@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.22
+
 - A shared skills directory such as `~/.agents/skills` is updated again on hosts where one of its applications is enabled but not installed. Earlier versions kept the recorded output there and reported `source-unavailable` whenever any sharing application, such as Devin on a machine without it, was missing, even though an installed application still selected the same skills.
 
 ## 0.5.21
