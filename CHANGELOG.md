@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A shared skills directory such as `~/.agents/skills` is updated again on hosts where one of its applications is enabled but not installed. Earlier versions kept the recorded output there and reported `source-unavailable` whenever any sharing application, such as Devin on a machine without it, was missing, even though an installed application still selected the same skills.
+
 ## 0.5.21
 
 - WorkBuddy (`workbuddy`) is a builtin application for user skills in `~/.workbuddy/skills` and MCP servers in `~/.workbuddy/mcp.json`; unrelated MCP entries are preserved. An existing `[targets.workbuddy]` definition keeps its paths instead of failing as a collision with the builtin.

@@ -208,3 +208,34 @@ test('an enabled app that is not detected is skipped until assume_installed name
     assert.equal(forced.exitCode, 0);
   });
 });
+
+test('a shared skills directory follows its installed members while another member is not installed', async () => {
+  await withScratchHomes(async (homes) => {
+    installApps(homes, 'codex');
+    const skill = path.join(homes.asbHome, 'skills', 'alpha', 'SKILL.md');
+    const write = (description: string): void => {
+      fs.mkdirSync(path.dirname(skill), { recursive: true });
+      fs.writeFileSync(
+        skill,
+        `---\nname: alpha\ndescription: ${description}\n---\nBody.\n`,
+        'utf-8'
+      );
+    };
+    writeUserConfig(
+      homes,
+      '[applications]\nenabled = ["codex", "devin"]\n\n[skills]\nenabled = ["alpha"]\n'
+    );
+    write('First wording');
+    await runSync();
+    write('Second wording');
+
+    const report = await runSync();
+
+    const shared = path.join(homes.agentsHome, '.agents', 'skills', 'alpha', 'SKILL.md');
+    assert.match(fs.readFileSync(shared, 'utf-8'), /Second wording/);
+    assert.equal(
+      report.entries.some((row) => row.detail === 'source-unavailable'),
+      false
+    );
+  });
+});

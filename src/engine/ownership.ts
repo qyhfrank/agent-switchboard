@@ -327,16 +327,17 @@ export function unavailable(slice: OwnedSlice, input: PlanInput, catalog: Source
           ]),
         ]
       : (slice.members ?? [slice.app]);
-  if (
-    members.some(
-      (app) =>
-        input.config.apps.enabled.includes(app) &&
-        !input.capture.installed[app] &&
-        !input.config.apps.assumeInstalled.includes(app) &&
-        slice.refs.some((ref) => input.selection(app, slice.type).includes(ref.id))
-    )
-  )
-    return true;
+  // An app that is enabled but not installed cannot show what it wants, so its recorded
+  // output stays put. A shared directory that an installed member still selects is
+  // that member's to rewrite.
+  const owners = members.filter(
+    (app) =>
+      input.config.apps.enabled.includes(app) &&
+      slice.refs.some((ref) => input.selection(app, slice.type).includes(ref.id))
+  );
+  const present = (app: string): boolean =>
+    Boolean(input.capture.installed[app]) || input.config.apps.assumeInstalled.includes(app);
+  if (owners.some((app) => !present(app)) && !owners.some(present)) return true;
   return slice.refs.some((ref) => {
     if (
       input.inventory.components.some(
