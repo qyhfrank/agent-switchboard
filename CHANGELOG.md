@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.23
+
 - A skill whose `SKILL.md` sets `disable-model-invocation: true` is distributed with an `agents/openai.yaml` that sets `policy.allow_implicit_invocation: false`, so Codex also treats it as manual-only. A skill that ships its own `agents/openai.yaml` keeps it unchanged, and `asb import` no longer copies the generated file back into the library. Library and plugin skills that carried this exact file only for Codex can drop it without changing what is distributed.
 
 ## 0.5.22
