@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A skill whose `SKILL.md` sets `disable-model-invocation: true` is distributed with an `agents/openai.yaml` that sets `policy.allow_implicit_invocation: false`, so Codex also treats it as manual-only. A skill that ships its own `agents/openai.yaml` keeps it unchanged, and `asb import` no longer copies the generated file back into the library. Library and plugin skills that carried this exact file only for Codex can drop it without changing what is distributed.
+
 ## 0.5.22
 
 - A shared skills directory such as `~/.agents/skills` is updated again on hosts where one of its applications is enabled but not installed. Earlier versions kept the recorded output there and reported `source-unavailable` whenever any sharing application, such as Devin on a machine without it, was missing, even though an installed application still selected the same skills.

@@ -5,9 +5,9 @@ import type { AppRow } from './apps.js';
 import { ownSkills } from './apps.js';
 import { ConfigError, effectiveSelection, type Homes, type ResolvedConfig } from './config.js';
 import { hookGroupOwner } from './hooks.js';
-import type { LibraryInventory } from './library.js';
+import { type LibraryInventory, skillFrontmatter } from './library.js';
 import { renderHookGroups } from './plan.js';
-import { writeFileAtomic } from './shapes.js';
+import { CODEX_MANUAL_ONLY_POLICY, CODEX_POLICY_REL, writeFileAtomic } from './shapes.js';
 
 export type ImportType = 'commands' | 'agents' | 'skills' | 'hooks';
 
@@ -72,7 +72,32 @@ async function mayWrite(target: string, options: ImportOptions): Promise<boolean
   return options.confirm ? options.confirm(target) : false;
 }
 
-function overlayBundle(source: string, target: string, skipHidden: boolean): string[] {
+/**
+ * The Codex policy of a manual-only skill is synthesized at scan, so an app's
+ * copy holding exactly that boilerplate is not imported into the library.
+ */
+function synthesizedCodexPolicy(skill: string): string | undefined {
+  const policy = path.join(skill, CODEX_POLICY_REL);
+  if (!fs.existsSync(policy) || fs.readFileSync(policy, 'utf-8') !== CODEX_MANUAL_ONLY_POLICY) {
+    return undefined;
+  }
+  let metadata: Record<string, unknown>;
+  try {
+    metadata = skillFrontmatter(fs.readFileSync(path.join(skill, 'SKILL.md'), 'utf-8'));
+  } catch {
+    // A malformed SKILL.md imports byte for byte; the library scan reports it.
+    return undefined;
+  }
+  return metadata['disable-model-invocation'] === true ? CODEX_POLICY_REL : undefined;
+}
+
+function overlayBundle(
+  source: string,
+  target: string,
+  skipHidden: boolean,
+  omit?: string
+): string[] {
+  const omitted = omit === undefined ? undefined : path.join(source, omit);
   const copied: string[] = [];
   const visit = (directory: string, prefix = ''): void => {
     for (const entry of fs
@@ -81,7 +106,7 @@ function overlayBundle(source: string, target: string, skipHidden: boolean): str
       if (skipHidden && entry.name.startsWith('.')) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) visit(path.join(directory, entry.name), rel);
-      else if (entry.isFile()) copied.push(rel);
+      else if (entry.isFile() && rel !== omit) copied.push(rel);
     }
   };
   visit(source);
@@ -90,13 +115,14 @@ function overlayBundle(source: string, target: string, skipHidden: boolean): str
   fs.cpSync(source, target, {
     recursive: true,
     force: true,
-    ...(skipHidden
-      ? {
-          filter: (candidate: string) =>
-            candidate === source || !path.basename(candidate).startsWith('.'),
-        }
-      : {}),
+    filter: (candidate: string) =>
+      candidate !== omitted &&
+      (!skipHidden || candidate === source || !path.basename(candidate).startsWith('.')),
   });
+  if (omit !== undefined) {
+    const parent = path.dirname(path.join(target, omit));
+    if (fs.existsSync(parent) && fs.readdirSync(parent).length === 0) fs.rmdirSync(parent);
+  }
   return overwritten;
 }
 
@@ -204,7 +230,7 @@ async function importSkills(
         entries.push({ type: 'skills', id, sourcePath: skill, path: target, outcome: 'skipped' });
         continue;
       }
-      const overwritten = overlayBundle(skill, target, true);
+      const overwritten = overlayBundle(skill, target, true, synthesizedCodexPolicy(skill));
       entries.push({
         type: 'skills',
         id,

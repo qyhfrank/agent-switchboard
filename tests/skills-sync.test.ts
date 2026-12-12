@@ -10,6 +10,7 @@ import {
   type RuleAppId,
   type ScratchHomes,
   seedSkill,
+  seedTree,
   skillsParentDir,
   withScratchHomes,
   writeUserConfig,
@@ -348,5 +349,34 @@ test('two apps sharing a project skills directory plan one physical writer', asy
     assert.equal(report.exitCode, 0, JSON.stringify(report.entries, null, 2));
     assert.equal(fs.existsSync(path.join(target, 'SKILL.md')), true);
     assert.equal(report.entries.filter((entry) => entry.path === target).length, 1);
+  });
+});
+
+test('a synthesized Codex policy replaces an identical library file without churn', async () => {
+  await withScratchHomes(async (homes) => {
+    const apps = ['claude-code', 'codex'] as const;
+    installApps(homes, ...apps);
+    const source = path.join(homes.asbHome, 'skills', 'manual');
+    const policy = 'policy:\n  allow_implicit_invocation: false\n';
+    seedTree(source, {
+      'SKILL.md':
+        '---\nname: manual\ndescription: Run on request\ndisable-model-invocation: true\n---\nBody.\n',
+      'agents/openai.yaml': policy,
+    });
+    writeUserConfig(homes, config(apps, ['manual']));
+    await runSync();
+
+    fs.rmSync(path.join(source, 'agents'), { recursive: true });
+
+    for (const report of [await runSync({ dryRun: true }), await runSync()]) {
+      for (const app of apps) {
+        assert.equal(skillsEntry(report, app, 'manual')?.outcome, 'unchanged', app);
+      }
+      assert.equal(report.exitCode, 0);
+    }
+    for (const app of apps) {
+      const target = path.join(bundlePath(homes, app, 'manual'), 'agents', 'openai.yaml');
+      assert.equal(fs.readFileSync(target, 'utf-8'), policy);
+    }
   });
 });

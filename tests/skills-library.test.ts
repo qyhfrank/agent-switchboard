@@ -132,6 +132,78 @@ test('a BOM before the frontmatter is tolerated', async () => {
   });
 });
 
+const MANUAL_ONLY_POLICY = 'policy:\n  allow_implicit_invocation: false\n';
+
+function manualOnlySkill(flag: string): string {
+  return `---\nname: manual\ndescription: Run on request\n${flag}---\nBody.\n`;
+}
+
+test('a manual-only skill gains a synthesized Codex policy in listing order', async () => {
+  await withScratchHomes(async (homes) => {
+    const dir = seedRawSkill(
+      homes.asbHome,
+      'manual',
+      manualOnlySkill('disable-model-invocation: true\n')
+    );
+    seedTree(dir, { 'agents/other.yaml': 'x\n', 'assets/a.txt': 'a\n', 'README.md': 'r\n' });
+
+    const [skill] = scanLibrary({ types: ['skills'] }).components;
+
+    assert.ok(skill?.files);
+    assert.deepEqual(
+      skill.files.map((file) => file.rel),
+      ['agents/openai.yaml', 'agents/other.yaml', 'assets/a.txt', 'README.md', 'SKILL.md']
+    );
+    const policy = skill.files.find((file) => file.rel === 'agents/openai.yaml');
+    assert.equal(policy?.bytes.toString('utf-8'), MANUAL_ONLY_POLICY);
+    assert.equal(policy?.mode, 0o644);
+    assert.equal(
+      fs.existsSync(path.join(dir, 'agents', 'openai.yaml')),
+      false,
+      'scan writes nothing'
+    );
+  });
+});
+
+test('a skill that ships its own Codex policy keeps it', async () => {
+  await withScratchHomes(async (homes) => {
+    const custom =
+      'interface:\n  display_name: Manual\npolicy:\n  allow_implicit_invocation: false\n';
+    const dir = seedRawSkill(
+      homes.asbHome,
+      'manual',
+      manualOnlySkill('disable-model-invocation: true\n')
+    );
+    seedTree(dir, { 'agents/openai.yaml': custom });
+
+    const [skill] = scanLibrary({ types: ['skills'] }).components;
+
+    const policies = skill?.files?.filter((file) => file.rel === 'agents/openai.yaml') ?? [];
+    assert.equal(policies.length, 1);
+    assert.equal(policies[0]?.bytes.toString('utf-8'), custom);
+  });
+});
+
+test('a skill without disable-model-invocation: true gains no Codex policy', async () => {
+  for (const flag of [
+    '',
+    'disable-model-invocation: false\n',
+    'disable-model-invocation: "true"\n',
+  ]) {
+    await withScratchHomes(async (homes) => {
+      seedRawSkill(homes.asbHome, 'manual', manualOnlySkill(flag));
+
+      const [skill] = scanLibrary({ types: ['skills'] }).components;
+
+      assert.deepEqual(
+        skill?.files?.map((file) => file.rel),
+        ['SKILL.md'],
+        `frontmatter ${JSON.stringify(flag)}`
+      );
+    });
+  }
+});
+
 test('listBundleFiles walks recursively, skips dot entries and symlinks, keeps bytes and mode', async () => {
   await withScratchHomes(async (homes) => {
     const bundle = seedTree(path.join(homes.root, 'bundle'), {

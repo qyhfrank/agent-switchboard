@@ -277,6 +277,14 @@ DeepSeek Harness uses `~/.dsh/AGENTS.md` for global rules. Skills are copied
 unchanged: for dsh, use a kebab-case `name`, a `description`, and hyphenated
 invocation fields such as `disable-model-invocation` and `user-invocable`.
 
+Codex reads a skill's invocation policy from `agents/openai.yaml` instead of
+`SKILL.md`. When a skill sets `disable-model-invocation: true` and has no
+`agents/openai.yaml` of its own, ASB adds one with
+`policy.allow_implicit_invocation: false` to the distributed bundle, so library
+and plugin skills do not need to carry the file. A skill that ships its own
+`agents/openai.yaml` keeps it unchanged. `asb import` leaves out a copy that
+matches the generated file exactly.
+
 Devin (`devin`) covers Devin CLI and Devin Desktop, which share
 `~/.config/devin` (`%APPDATA%\devin` on Windows). Global rules go to
 `AGENTS.md`, agents to `agents/<id>.md`, hooks to the `hooks` key of

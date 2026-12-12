@@ -190,6 +190,46 @@ test('a forced skill import overlays copied files and preserves library-only fil
   });
 });
 
+test('a skill import leaves out the Codex policy the library synthesizes', async () => {
+  await withScratchHomes(async (homes) => {
+    installApps(homes, 'codex');
+    const policy = 'policy:\n  allow_implicit_invocation: false\n';
+    const custom = `interface:\n  display_name: Custom\n${policy}`;
+    const manual = (flag: string) =>
+      `---\nname: manual\ndescription: Run on request\n${flag}---\nBody.\n`;
+    seedTree(path.join(homes.agentsHome, '.codex', 'skills'), {
+      'synthesized/SKILL.md': manual('disable-model-invocation: true\n'),
+      'synthesized/agents/openai.yaml': policy,
+      'custom/SKILL.md': manual('disable-model-invocation: true\n'),
+      'custom/agents/openai.yaml': custom,
+      'automatic/SKILL.md': manual(''),
+      'automatic/agents/openai.yaml': policy,
+    });
+
+    const result = await runImport('codex', undefined, { types: ['skills'] });
+
+    assert.equal(result.exitCode, 0, JSON.stringify(result.entries));
+    const library = path.join(homes.asbHome, 'skills');
+    assert.equal(fs.existsSync(path.join(library, 'synthesized', 'agents')), false);
+    assert.equal(
+      fs.readFileSync(path.join(library, 'custom', 'agents', 'openai.yaml'), 'utf-8'),
+      custom
+    );
+    assert.equal(
+      fs.readFileSync(path.join(library, 'automatic', 'agents', 'openai.yaml'), 'utf-8'),
+      policy
+    );
+    const synthesized = scanLibrary({ types: ['skills'] }).components.find(
+      (component) => component.id === 'synthesized'
+    );
+    assert.equal(
+      synthesized?.files?.find((file) => file.rel === 'agents/openai.yaml')?.bytes.toString(),
+      policy,
+      'the library scan restores the omitted policy'
+    );
+  });
+});
+
 test('init writes a dormant commented scaffold marking the detected apps', async () => {
   await withScratchHomes(async (homes) => {
     installApps(homes, 'claude-code', 'cursor');

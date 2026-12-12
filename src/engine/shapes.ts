@@ -257,6 +257,41 @@ export function listBundleFiles(root: string): BundleFile[] {
 }
 
 /**
+ * Codex reads a skill's invocation policy from `agents/openai.yaml`, not from
+ * SKILL.md frontmatter. A bundle whose frontmatter sets
+ * `disable-model-invocation: true` gains this file unless it ships its own.
+ */
+export const CODEX_POLICY_REL = 'agents/openai.yaml';
+export const CODEX_MANUAL_ONLY_POLICY = 'policy:\n  allow_implicit_invocation: false\n';
+
+/** Order of `listBundleFiles`: entries sort per directory level, depth first. */
+function compareBundleRel(a: string, b: string): number {
+  const left = a.split('/');
+  const right = b.split('/');
+  for (let index = 0; index < Math.min(left.length, right.length); index++) {
+    const order = (left[index] as string).localeCompare(right[index] as string);
+    if (order !== 0) return order;
+  }
+  return left.length - right.length;
+}
+
+/** Bundle files plus the synthesized Codex policy when the skill is manual-only. */
+export function withCodexPolicy(
+  files: BundleFile[],
+  metadata: Record<string, unknown>
+): BundleFile[] {
+  if (metadata['disable-model-invocation'] !== true) return files;
+  if (files.some((file) => file.rel === CODEX_POLICY_REL)) return files;
+  const policy: BundleFile = {
+    rel: CODEX_POLICY_REL,
+    bytes: Buffer.from(CODEX_MANUAL_ONLY_POLICY, 'utf-8'),
+    mode: 0o644,
+  };
+  const index = files.findIndex((file) => compareBundleRel(file.rel, CODEX_POLICY_REL) > 0);
+  return index < 0 ? [...files, policy] : [...files.slice(0, index), policy, ...files.slice(index)];
+}
+
+/**
  * tree hash over a target bundle: `tree:<sha256>` covering
  * every entry except generated caches (dot files included), its rel path, and
  * its permission bits.

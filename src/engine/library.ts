@@ -5,7 +5,7 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { type ComponentType, type PluginExpansion, resolveHomes } from './config.js';
 import { inferServerType, type McpServerValue } from './dialects.js';
-import { type BundleFile, listBundleFiles } from './shapes.js';
+import { type BundleFile, listBundleFiles, withCodexPolicy } from './shapes.js';
 import type { PluginDescriptor } from './sources.js';
 
 /**
@@ -177,6 +177,11 @@ function parseFrontmatterMarkdown(
   return { metadata, content: body };
 }
 
+/** A SKILL.md's frontmatter fields, before the skill schema checks them. */
+export function skillFrontmatter(source: string): Record<string, unknown> {
+  return parseFrontmatterMarkdown(source, z.object({}).passthrough(), 'Skill').metadata;
+}
+
 function parseRuleMarkdown(source: string): { metadata: RuleMetadata; content: string } {
   return parseFrontmatterMarkdown(source, ruleMetadataSchema, 'Rule');
 }
@@ -342,7 +347,7 @@ function scanSkillBundle(dirPath: string, owner: Owner, inventory: LibraryInvent
       path: dirPath,
       content: parsed.content,
       metadata: parsed.metadata,
-      files: listBundleFiles(dirPath),
+      files: withCodexPolicy(listBundleFiles(dirPath), parsed.metadata),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
