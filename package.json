@@ -29,6 +29,10 @@
   ],
   "author": "",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qyhfrank/agent-switchboard.git"
+  },
   "engines": {
     "node": ">=20"
   },
