@@ -285,6 +285,37 @@ and plugin skills do not need to carry the file. A skill that ships its own
 `agents/openai.yaml` keeps it unchanged. `asb import` leaves out a copy that
 matches the generated file exactly.
 
+`[skills].manual_only` distributes selected skills as manual-only without
+editing their source, including plugin skills in a checkout ASB manages:
+
+```toml
+[skills]
+enabled = ["research", "team-tools:deploy"]
+manual_only = ["team-tools:deploy"]
+```
+
+Each copy of a listed skill gets `disable-model-invocation: true` in its
+`SKILL.md` frontmatter, plus the Codex policy above unless the skill ships its
+own `agents/openai.yaml`. An existing top-level `disable-model-invocation`
+entry is replaced along with its indented value lines; otherwise the field goes
+last in the frontmatter. The rest of the file is unchanged. If the edit would
+change how any other field parses, ASB reports the skill as failed for that
+scope and leaves its existing copies in place. Listing an id does not select
+it. The list applies only to the scope of its file: user scope reads
+`config.toml` or the active profile, and a project reads only its own
+`.asb.toml`. A project normally skips skills that user scope already
+distributes, but it writes its own copy of such a skill when its `.asb.toml`
+renders it differently: listing a user-scope manual-only skill in
+`[skills].enabled` (or selecting it through its own `[plugins].enabled` or app
+override) gives the project an automatic copy, and listing a user-scope
+automatic skill in `[skills].manual_only` gives it a manual-only copy. A
+project that only inherits a skill gets no copy. Removing an id from the list
+restores the source `SKILL.md` on the next sync, which stays manual-only if
+the source sets the field itself, and removes the Codex policy file ASB
+generated for it. When an app's copy differs
+from the library source only by that field, `asb import` keeps the source
+`SKILL.md`.
+
 Devin (`devin`) covers Devin CLI and Devin Desktop, which share
 `~/.config/devin` (`%APPDATA%\devin` on Windows). Global rules go to
 `AGENTS.md`, agents to `agents/<id>.md`, hooks to the `hooks` key of
@@ -433,7 +464,8 @@ External marketplace entries are materialized only when selected content needs
 them.
 
 `asb remove <source>` retires every id that came from the source, in the
-top-level lists, the plugin list, and any per-application override, takes the
+top-level lists, the plugin list, any per-application override and
+`[skills].manual_only`, takes the
 slices they distributed, and only then drops the declaration and any managed
 checkout. Distribution records let the sweep reach previously managed output
 even when an application has been disabled. Its sweep covers both scopes of the run, so a project in

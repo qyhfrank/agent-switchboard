@@ -719,31 +719,34 @@ function claudeInstructionsConflict(targetPath: string, subject: string): Action
   };
 }
 
-export function planRules(input: PlanInput): Action[] {
-  const { config, inventory, capture, table } = input;
+/**
+ * Library-level facts belong to the one library both phases read, so the user
+ * phase is their single voice: failures always surface, selected or not
+ * (containment: the failed entry errors, everything else proceeds), and an id
+ * two sources both claim resolves to the first reading with the losing source
+ * named, so the collision is visible rather than inferred from content nobody
+ * asked for. A manual-only render failure belongs to the phase whose selection
+ * file asked for it, so each phase reports its own. Each row carries the type
+ * of the component it names, which is how explain files it.
+ */
+export function planLibrary(input: PlanInput): Action[] {
+  const { inventory } = input;
   const actions: Action[] = [];
-  const staleActions: Action[] = [];
+  for (const failure of inventory.failed) {
+    if (input.project && failure.detail === undefined) continue;
+    actions.push({
+      app: null,
+      type: failure.type,
+      id: failure.id,
+      path: failure.path,
+      op: 'none',
+      outcome: 'failed',
+      detail: failure.detail ?? 'parse-error',
+      reason: failure.error,
+    });
+  }
 
-  // Library-level facts belong to the one library both phases read, so the
-  // user phase is their single voice: failures always surface, selected or not
-  // (containment: the failed entry errors, everything else proceeds), and an
-  // id two sources both claim resolves to the first reading with the losing
-  // source named, so the collision is visible rather than inferred from
-  // content nobody asked for.
   if (!input.project) {
-    for (const failure of inventory.failed) {
-      actions.push({
-        app: null,
-        type: failure.type,
-        id: failure.id,
-        path: failure.path,
-        op: 'none',
-        outcome: 'failed',
-        detail: 'parse-error',
-        reason: failure.error,
-      });
-    }
-
     for (const duplicate of inventory.duplicates) {
       actions.push({
         app: null,
@@ -757,6 +760,18 @@ export function planRules(input: PlanInput): Action[] {
       });
     }
   }
+  return actions;
+}
+
+/** The library-level rows, then the rules targets: the user phase reports both once. */
+export function planRules(input: PlanInput): Action[] {
+  return [...planLibrary(input), ...planRuleTargets(input)];
+}
+
+function planRuleTargets(input: PlanInput): Action[] {
+  const { config, inventory, capture, table } = input;
+  const actions: Action[] = [];
+  const staleActions: Action[] = [];
 
   const resolveFor = rulesResolver(input);
   const ruleBlocksFor = ruleBlockResolver(config, inventory);
@@ -4066,6 +4081,22 @@ export function explainHooks(input: PlanInput, target: string): ExplainSlice[] {
   return slices;
 }
 
+/** Library-level rows for one target, each under the type of the component it names. */
+export function explainLibrary(
+  input: PlanInput,
+  target: string,
+  wants: (type: string) => boolean
+): ExplainSlice[] {
+  return planLibrary(input)
+    .filter(
+      (action) =>
+        action.type !== null &&
+        wants(action.type) &&
+        (action.id === target || action.path === target)
+    )
+    .map(librarySlice);
+}
+
 /**
  * One-target view over the same planner: match a component id, app id, or
  * target path (exact or basename) and join each matched slice with the bytes
@@ -4076,7 +4107,7 @@ export function explainRules(input: PlanInput, target: string): ExplainSlice[] {
   const resolveFor = rulesResolver(input);
 
   const slices: ExplainSlice[] = [];
-  for (const action of planRules(input)) {
+  for (const action of planRuleTargets(input)) {
     if (action.app === null) {
       if (action.id === target || action.path === target) {
         slices.push(librarySlice(action));

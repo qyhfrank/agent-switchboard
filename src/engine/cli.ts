@@ -17,6 +17,7 @@ import {
   clearDefaultProfile,
   defaultProfilePath,
   editSelection,
+  effectiveManualOnly,
   effectiveSelection,
   loadConfig,
   mergeIncrementalSelection,
@@ -33,7 +34,12 @@ import {
 } from './config.js';
 import { expandHome, type RemoteSource } from './git.js';
 import { type ImportOptions, type ImportResult, importFromApp } from './importer.js';
-import { buildPluginExpansion, type LibraryInventory, scanLibrary } from './library.js';
+import {
+  buildPluginExpansion,
+  type LibraryInventory,
+  scanLibrary,
+  withManualOnlySkills,
+} from './library.js';
 import { applyNative, captureNative, planNative } from './native.js';
 import {
   applyWithOwnership,
@@ -50,6 +56,7 @@ import {
   explainAgents,
   explainCommands,
   explainHooks,
+  explainLibrary,
   explainMcp,
   explainNative,
   explainRules,
@@ -111,6 +118,7 @@ import {
   isGitUrl,
   parseGitUrl,
   type ReadinessRow,
+  type RetiredSelection,
   readSourceCatalog,
   refreshableSources,
   removeSource,
@@ -1388,10 +1396,22 @@ export async function runSync(opts: SyncOptions = {}, heldLock?: RunLock): Promi
           layer.exists
       );
       const guard = project ? projectGuard(resolvedBase, userTable, project.root) : undefined;
-      const capture = captureFor(config, table, inventory, selection, opts.all === true, guard);
+      // Each scope renders its own manual-only skills from the one library.
+      const phaseInventory = withManualOnlySkills(
+        inventory,
+        effectiveManualOnly(config, selection)
+      );
+      const capture = captureFor(
+        config,
+        table,
+        phaseInventory,
+        selection,
+        opts.all === true,
+        guard
+      );
       const initialInput = {
         config,
-        inventory,
+        inventory: phaseInventory,
         capture,
         table,
         selection,
@@ -1572,7 +1592,7 @@ export async function runSync(opts: SyncOptions = {}, heldLock?: RunLock): Promi
               slice.refs.some(
                 (ref) =>
                   selection(app, slice.type).includes(ref.id) &&
-                  !inventory.components.some(
+                  !phaseInventory.components.some(
                     (component) => component.type === slice.type && component.id === ref.id
                   )
               )
@@ -1673,11 +1693,12 @@ export async function runExplain(
   ): ScopedSlice[] => {
     const scope: ReportEntry['scope'] = project === undefined ? 'user' : 'project';
     const guard = project ? projectGuard(resolvedBase, userTable, project.root) : undefined;
-    const capture = captureFor(config, table, inventory, selection, false, guard);
+    const phaseInventory = withManualOnlySkills(inventory, effectiveManualOnly(config, selection));
+    const capture = captureFor(config, table, phaseInventory, selection, false, guard);
     const ownership = new DistributionOwnership({ config, project });
     const planInput = {
       config,
-      inventory,
+      inventory: phaseInventory,
       capture,
       table,
       selection,
@@ -1686,6 +1707,7 @@ export async function runExplain(
       ...(project ? { project } : {}),
     };
     return [
+      ...explainLibrary(planInput, target, wants),
       ...(wants('rules') ? explainRules(planInput, target) : []),
       ...(wants('commands') ? explainCommands(planInput, target) : []),
       ...(wants('agents') ? explainAgents(planInput, target) : []),
@@ -1834,20 +1856,20 @@ export async function runAddSource(location: string, opts: AddSourceOptions = {}
 }
 
 /** One row per id this command disabled: a config edit is never silent. */
-function retiredEntries(
-  retired: readonly { type: ComponentType | 'plugins' | 'native_plugins'; id: string }[],
-  namespace: string
-): ReportEntry[] {
-  return retired.map((row) => ({
-    app: null,
-    type: row.type,
-    id: row.id,
-    path: null,
-    outcome: 'removed' as const,
-    detail: 'retired',
-    reason: `disabled in [${row.type}] because source "${namespace}" provided it`,
-    scope: 'user' as const,
-  }));
+function retiredEntries(retired: readonly RetiredSelection[], namespace: string): ReportEntry[] {
+  return retired.map((row) => {
+    const edit = row.list ? `removed from [${row.type}].${row.list}` : `disabled in [${row.type}]`;
+    return {
+      app: null,
+      type: row.type,
+      id: row.id,
+      path: null,
+      outcome: 'removed' as const,
+      detail: 'retired',
+      reason: `${edit} because source "${namespace}" provided it`,
+      scope: 'user' as const,
+    };
+  });
 }
 
 /**

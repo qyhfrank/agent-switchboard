@@ -345,9 +345,14 @@ export function unavailable(slice: OwnedSlice, input: PlanInput, catalog: Source
       )
     )
       return false;
+    // A parse failure hides what its source provides, so every id it recorded
+    // stays. A manual-only render failure hides one skill only: it keeps that
+    // id whatever source now provides it, and nothing else from its source.
     if (
       input.inventory.failed.some(
-        (failure) => failure.type === slice.type && failure.source === ref.source
+        (failure) =>
+          failure.type === slice.type &&
+          (failure.detail === 'manual-only' ? failure.id === ref.id : failure.source === ref.source)
       )
     )
       return true;

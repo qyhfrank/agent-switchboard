@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `[skills].manual_only` lists skills to distribute as manual-only without editing their source, which also covers plugin skills in a checkout ASB manages. Each distributed copy gets `disable-model-invocation: true` in its `SKILL.md` frontmatter and, unless the skill ships its own `agents/openai.yaml`, the Codex policy. Listing a skill does not enable it. A project's `.asb.toml` list applies only to that project's copies, and the user scope list applies only to user scope. A project can override a user-scope skill for itself: selecting a user-scope manual-only skill in its own `.asb.toml` writes an automatic project copy, and listing a user-scope automatic skill in its `[skills].manual_only` writes a manual-only project copy. A project that only inherits the skill gets no copy. Removing a skill from the list restores its source `SKILL.md` and removes the generated policy file. A skill whose frontmatter cannot take the field without changing other fields is reported as failed, and its existing copies stay in place. `asb remove <source>` also drops the source's skills from the list.
+
 ## 0.5.23
 
 - A skill whose `SKILL.md` sets `disable-model-invocation: true` is distributed with an `agents/openai.yaml` that sets `policy.allow_implicit_invocation: false`, so Codex also treats it as manual-only. A skill that ships its own `agents/openai.yaml` keeps it unchanged, and `asb import` no longer copies the generated file back into the library. Library and plugin skills that carried this exact file only for Codex can drop it without changing what is distributed.

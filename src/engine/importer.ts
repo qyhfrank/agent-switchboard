@@ -5,7 +5,7 @@ import type { AppRow } from './apps.js';
 import { ownSkills } from './apps.js';
 import { ConfigError, effectiveSelection, type Homes, type ResolvedConfig } from './config.js';
 import { hookGroupOwner } from './hooks.js';
-import { type LibraryInventory, skillFrontmatter } from './library.js';
+import { type LibraryInventory, manualOnlySkillMarkdown, skillFrontmatter } from './library.js';
 import { renderHookGroups } from './plan.js';
 import { CODEX_MANUAL_ONLY_POLICY, CODEX_POLICY_REL, writeFileAtomic } from './shapes.js';
 
@@ -25,6 +25,12 @@ export interface ImportEntry {
   path: string;
   outcome: 'written' | 'skipped' | 'failed';
   reason?: string;
+}
+
+/** The user scope an import reads: its selection and the library it resolves against. */
+export interface ImportContext {
+  config: ResolvedConfig;
+  inventory: LibraryInventory;
 }
 
 export interface ImportResult {
@@ -91,13 +97,32 @@ function synthesizedCodexPolicy(skill: string): string | undefined {
   return metadata['disable-model-invocation'] === true ? CODEX_POLICY_REL : undefined;
 }
 
+/**
+ * The library's SKILL.md for `id` when the app's copy is exactly its
+ * manual-only render, whatever `[skills].manual_only` says now: the entry the
+ * render added does not return to the library, even after the list or the
+ * profile that asked for it changed.
+ */
+function renderedSource(inventory: LibraryInventory, id: string, skill: string): Buffer | null {
+  const component = inventory.components.find(
+    (candidate) => candidate.type === 'skills' && candidate.id === id
+  );
+  // A source already manual-only distributes as it is (see
+  // withManualOnlySkills), so its app copy is never a render.
+  if (component?.metadata['disable-model-invocation'] === true) return null;
+  const source = component?.files?.find((file) => file.rel === 'SKILL.md')?.bytes;
+  const render = source && manualOnlySkillMarkdown(source);
+  if (!source || !render || render.equals(source)) return null;
+  return fs.readFileSync(path.join(skill, 'SKILL.md')).equals(render) ? source : null;
+}
+
 function overlayBundle(
   source: string,
   target: string,
   skipHidden: boolean,
-  omit?: string
+  omit: readonly string[] = []
 ): string[] {
-  const omitted = omit === undefined ? undefined : path.join(source, omit);
+  const omitted = new Set(omit.map((rel) => path.join(source, rel)));
   const copied: string[] = [];
   const visit = (directory: string, prefix = ''): void => {
     for (const entry of fs
@@ -106,7 +131,7 @@ function overlayBundle(
       if (skipHidden && entry.name.startsWith('.')) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) visit(path.join(directory, entry.name), rel);
-      else if (entry.isFile() && rel !== omit) copied.push(rel);
+      else if (entry.isFile() && !omit.includes(rel)) copied.push(rel);
     }
   };
   visit(source);
@@ -116,12 +141,14 @@ function overlayBundle(
     recursive: true,
     force: true,
     filter: (candidate: string) =>
-      candidate !== omitted &&
+      !omitted.has(candidate) &&
       (!skipHidden || candidate === source || !path.basename(candidate).startsWith('.')),
   });
-  if (omit !== undefined) {
-    const parent = path.dirname(path.join(target, omit));
-    if (fs.existsSync(parent) && fs.readdirSync(parent).length === 0) fs.rmdirSync(parent);
+  for (const rel of omit) {
+    const parent = path.dirname(path.join(target, rel));
+    if (parent !== target && fs.existsSync(parent) && fs.readdirSync(parent).length === 0) {
+      fs.rmdirSync(parent);
+    }
   }
   return overwritten;
 }
@@ -195,7 +222,8 @@ async function importSkills(
   row: AppRow,
   homes: Homes,
   sourceOverride: string | undefined,
-  options: ImportOptions
+  options: ImportOptions,
+  context: ImportContext
 ): Promise<ImportEntry[]> {
   const skills = ownSkills(row);
   if (!skills?.importable) return [];
@@ -230,7 +258,21 @@ async function importSkills(
         entries.push({ type: 'skills', id, sourcePath: skill, path: target, outcome: 'skipped' });
         continue;
       }
-      const overwritten = overlayBundle(skill, target, true, synthesizedCodexPolicy(skill));
+      // A rendered SKILL.md never enters the copy: the library source is
+      // written in its place as a regular file, or left alone when the target
+      // already holds it, so no app-side link is copied or written through.
+      const restored = renderedSource(context.inventory, id, skill);
+      const policy = synthesizedCodexPolicy(skill);
+      const omit = [...(policy ? [policy] : []), ...(restored ? ['SKILL.md'] : [])];
+      const overwritten = overlayBundle(skill, target, true, omit);
+      if (restored) {
+        const skillFile = path.join(target, 'SKILL.md');
+        const current = fs.existsSync(skillFile) ? fs.readFileSync(skillFile) : null;
+        if (!current?.equals(restored)) {
+          writeFileAtomic(skillFile, restored);
+          if (current) overwritten.push('SKILL.md');
+        }
+      }
       entries.push({
         type: 'skills',
         id,
@@ -258,7 +300,7 @@ async function importHooks(
   homes: Homes,
   sourceOverride: string | undefined,
   options: ImportOptions,
-  context: { config: ResolvedConfig; inventory: LibraryInventory }
+  context: ImportContext
 ): Promise<ImportEntry[]> {
   if (!row.hooks?.importable) return [];
   const source = path.resolve(sourceOverride ?? row.hooks.path(homes));
@@ -368,7 +410,7 @@ export async function importFromApp(
   homes: Homes,
   sourcePath: string | undefined,
   options: ImportOptions,
-  context: { config: ResolvedConfig; inventory: LibraryInventory }
+  context: ImportContext
 ): Promise<ImportResult> {
   const supported = importableTypes(row);
   const requested = options.types?.length ? [...new Set(options.types)] : supported;
@@ -387,7 +429,7 @@ export async function importFromApp(
     if (type === 'commands' || type === 'agents') {
       entries.push(...(await importEntries(type, row, homes, sourcePath, options)));
     } else if (type === 'skills') {
-      entries.push(...(await importSkills(row, homes, sourcePath, options)));
+      entries.push(...(await importSkills(row, homes, sourcePath, options, context)));
     } else {
       entries.push(...(await importHooks(row, homes, sourcePath, options, context)));
     }

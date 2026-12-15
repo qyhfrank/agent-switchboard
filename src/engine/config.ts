@@ -171,6 +171,9 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 
 const selectionSection = z.object({ enabled: idArray.optional() }).strict();
 
+/** `manual_only` renders listed skills manual-only; it selects nothing itself. */
+const skillsSection = selectionSection.extend({ manual_only: idArray.optional() });
+
 /**
  * A rule delimits its block with `<!-- <id>:start -->`, and the region around
  * the whole composition uses the same spelling with the id `rules`. A rule
@@ -384,7 +387,7 @@ const layerSchema = z
     mcp: selectionSection.optional(),
     commands: selectionSection.optional(),
     agents: selectionSection.optional(),
-    skills: selectionSection.optional(),
+    skills: skillsSection.optional(),
     hooks: selectionSection.optional(),
     rules: rulesSection.optional(),
     distribution: distributionSection.optional(),
@@ -449,10 +452,11 @@ function knownKeysFor(pathParts: readonly (string | number)[]): readonly string[
   switch (head) {
     case 'rules':
       return ['enabled', 'includeDelimiters'];
+    case 'skills':
+      return ['enabled', 'manual_only'];
     case 'mcp':
     case 'commands':
     case 'agents':
-    case 'skills':
     case 'hooks':
       return ['enabled'];
     case 'applications':
@@ -753,6 +757,12 @@ export function effectiveSelection(
  * taken over canonical ids, so both configs must already carry the library's
  * expansion. An app the base does not enable holds nothing at user scope and
  * contributes an empty base side.
+ *
+ * A skill both scopes select still belongs to the project when the two
+ * `[skills].manual_only` lists disagree on it and the `.asb.toml` itself says
+ * so: by listing it manual-only, or by selecting it while the user scope lists
+ * it. A project that merely inherits a user-scope manual-only skill carries no
+ * copy of its own.
  */
 export function selectionDelta(
   overlay: ResolvedConfig,
@@ -763,7 +773,59 @@ export function selectionDelta(
   const already = new Set(
     base.apps.enabled.includes(appId) ? effectiveSelection(base, appId, type) : []
   );
-  return effectiveSelection(overlay, appId, type).filter((id) => !already.has(id));
+  const overrides = type === 'skills' ? manualOnlyOverrides(overlay, base, appId) : () => false;
+  return effectiveSelection(overlay, appId, type).filter((id) => !already.has(id) || overrides(id));
+}
+
+/**
+ * Whether the project renders a skill the user scope also selects differently
+ * enough to need its own copy. Overlay and base share one expansion, so both
+ * lists canonicalize through the same aliases.
+ */
+function manualOnlyOverrides(
+  overlay: ResolvedConfig,
+  base: ResolvedConfig,
+  appId: string
+): (id: string) => boolean {
+  const aliases = overlay.plugins.expansion?.componentAliases ?? {};
+  const listed = (config: ResolvedConfig) =>
+    new Set(config.skills.manualOnly.map((id) => aliases[id] ?? id));
+  const projectManual = listed(overlay);
+  const userManual = listed(base);
+  let selected: Set<string> | undefined;
+  return (id) => {
+    if (projectManual.has(id)) return !userManual.has(id);
+    if (!userManual.has(id)) return false;
+    selected ??= new Set(projectOwnSkills(overlay, appId));
+    return selected.has(id);
+  };
+}
+
+/**
+ * The skills the `.asb.toml` selects for this app by itself: its own
+ * `[skills]` and `[plugins]` lists and its own per-app override, without the
+ * user-scope selection it otherwise inherits.
+ */
+function projectOwnSkills(overlay: ResolvedConfig, appId: string): string[] {
+  const values = overlay.layers.find((layer) => layer.kind === 'project')?.values;
+  if (!values) return [];
+  const app = values.applications?.[appId];
+  const override = isPlainObject(app) ? (app as AppOverride) : undefined;
+  const own: ResolvedConfig = {
+    ...overlay,
+    selection: {
+      ...overlay.selection,
+      skills: values.skills?.enabled ?? [],
+      plugins: values.plugins?.enabled ?? [],
+    },
+    apps: {
+      ...overlay.apps,
+      overrides: override
+        ? { [appId]: { skills: override.skills, plugins: override.plugins } }
+        : {},
+    },
+  };
+  return effectiveSelection(own, appId, 'skills');
 }
 
 /**
@@ -789,6 +851,25 @@ export function selectedPluginIds(config: ResolvedConfig): Set<string> {
   return selected;
 }
 
+/**
+ * Canonical ids of the skills this scope distributes manual-only: the ones
+ * `[skills].manual_only` lists among those an enabled app selects. Listing an
+ * id selects nothing; it changes how a selected skill renders.
+ */
+export function effectiveManualOnly(
+  config: ResolvedConfig,
+  selection: (appId: string, type: ComponentType) => string[] = (appId, type) =>
+    effectiveSelection(config, appId, type)
+): Set<string> {
+  const aliases = config.plugins.expansion?.componentAliases ?? {};
+  const listed = new Set(config.skills.manualOnly.map((id) => aliases[id] ?? id));
+  return new Set(
+    config.apps.enabled
+      .flatMap((appId) => selection(appId, 'skills'))
+      .filter((id) => listed.has(id))
+  );
+}
+
 export function effectiveIncludeDelimiters(config: ResolvedConfig, appId: string): boolean {
   return config.apps.overrides[appId]?.rules?.includeDelimiters ?? config.rules.includeDelimiters;
 }
@@ -810,6 +891,11 @@ export interface ResolvedConfig {
     expansion?: PluginExpansion;
   };
   rules: { includeDelimiters: boolean };
+  /**
+   * `[skills].manual_only` of the scope this config distributes: the active
+   * selection file at user scope, the `.asb.toml` alone at project scope.
+   */
+  skills: { manualOnly: string[] };
   distribution: {
     project: {
       mode: 'managed' | 'exclusive' | 'none';
@@ -924,6 +1010,14 @@ export function loadConfig(opts: LoadConfigOptions = {}): ResolvedConfig {
       autoUpdate: pluginsSectionValues.auto_update === true,
     },
     rules: { includeDelimiters: rulesValues.includeDelimiters === true },
+    // A project distributes only its increment, so its manual-only list is
+    // its own: a user-scope entry never reaches a project copy, and a project
+    // entry never changes what user scope renders.
+    skills: {
+      manualOnly: idList(
+        projectLayer ? projectLayer.values.skills?.manual_only : section('skills').manual_only
+      ),
+    },
     distribution: {
       project: {
         mode: (projectValues.mode as 'managed' | 'exclusive' | 'none' | undefined) ?? 'managed',
@@ -1250,6 +1344,11 @@ export interface EditSelectionOptions {
   profile?: string | null;
   project?: string;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Edit `[skills].manual_only` instead of a selection list. It takes
+   * `enable`/`disable` only, at the top level of the `skills` section.
+   */
+  list?: 'manual_only';
 }
 
 /**
@@ -1262,6 +1361,12 @@ export function editSelection(options: EditSelectionOptions): void {
   const homes = resolveHomes(env);
   if (options.profile && options.project) {
     throw new ConfigError('Selection edit accepts either profile or project scope, not both.');
+  }
+  if (
+    options.list === 'manual_only' &&
+    (options.type !== 'skills' || options.app !== undefined || options.replace !== undefined)
+  ) {
+    throw new ConfigError('manual_only is a top-level [skills] list edited by enable/disable.');
   }
   const profile =
     options.project || options.profile === null ? null : resolveProfile(options.profile, env).name;
@@ -1333,7 +1438,9 @@ export function editSelection(options: EditSelectionOptions): void {
     }
   };
 
-  if (replacementInput !== undefined) {
+  if (options.list === 'manual_only') {
+    mutate('manual_only', additionsInput, removals);
+  } else if (replacementInput !== undefined) {
     const desired = replacementInput;
     if (!section) {
       const separator =

@@ -837,7 +837,7 @@ export function removeSource(
     pluginIds?: readonly string[];
     env?: NodeJS.ProcessEnv;
   } = {}
-): { retired: { type: ComponentType | 'plugins' | 'native_plugins'; id: string }[] } {
+): { retired: RetiredSelection[] } {
   const { cacheOwnerPath, rollback } = removeSourceContent(config, namespace);
   try {
     editSourceDeclaration({ namespace, env: opts.env });
@@ -857,6 +857,14 @@ export function removeSource(
   };
 }
 
+/** An id a source removal took out of the active selection file. */
+export interface RetiredSelection {
+  type: ComponentType | 'plugins' | 'native_plugins';
+  id: string;
+  /** Set when the id left `[skills].manual_only` rather than a selection list. */
+  list?: 'manual_only';
+}
+
 /**
  * Splice this source's ids out of every enabled list that carries them: the
  * global lists, the plugin list, and the per-app overrides. Between them
@@ -871,10 +879,10 @@ export function retireSourceSelection(
   componentIds: readonly string[],
   pluginIds: readonly string[],
   env: NodeJS.ProcessEnv | undefined
-): { type: ComponentType | 'plugins' | 'native_plugins'; id: string }[] {
+): RetiredSelection[] {
   const expansion = config.plugins.expansion;
   const profile = config.profile ?? undefined;
-  const retired: { type: ComponentType | 'plugins' | 'native_plugins'; id: string }[] = [];
+  const retired: RetiredSelection[] = [];
   // An id spelled `name@<namespace>` names this source even when the source
   // never resolved, so no catalog row could enumerate it.
   const spelledPlugin = (ref: string): boolean => ref.endsWith(`@${namespace}`);
@@ -889,6 +897,16 @@ export function retireSourceSelection(
     if (hits.length === 0) continue;
     editSelection({ type, disable: hits, profile, env });
     for (const id of hits) retired.push({ type, id });
+  }
+
+  // A manual-only entry selects nothing, but left behind its spelling could
+  // name a later source's skill of the same name.
+  const manualOnlyHits = config.skills.manualOnly.filter(
+    (ref) => wantedComponents.has(expansion?.componentAliases[ref] ?? ref) || spelledComponent(ref)
+  );
+  if (manualOnlyHits.length > 0) {
+    editSelection({ type: 'skills', list: 'manual_only', disable: manualOnlyHits, profile, env });
+    for (const id of manualOnlyHits) retired.push({ type: 'skills', id, list: 'manual_only' });
   }
 
   const wantedPlugins = new Set(pluginIds);

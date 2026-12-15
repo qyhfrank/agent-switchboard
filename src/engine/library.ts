@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
@@ -53,6 +54,11 @@ export interface FailedComponent {
   source: string;
   path: string;
   error: string;
+  /**
+   * Set when the failure belongs to one scope's rendering rather than to the
+   * library, so the project phase reports it too.
+   */
+  detail?: 'manual-only';
 }
 
 /** A component id a later source repeated: the first reading stays. */
@@ -180,6 +186,50 @@ function parseFrontmatterMarkdown(
 /** A SKILL.md's frontmatter fields, before the skill schema checks them. */
 export function skillFrontmatter(source: string): Record<string, unknown> {
   return parseFrontmatterMarkdown(source, z.object({}).passthrough(), 'Skill').metadata;
+}
+
+const MANUAL_ONLY_KEY = 'disable-model-invocation';
+const MANUAL_ONLY_LINE = `${MANUAL_ONLY_KEY}: true`;
+const MANUAL_ONLY_ENTRY = /^(["']?)disable-model-invocation\1[ \t]*:/;
+const FRONTMATTER_WITH_INDICES = new RegExp(FRONTMATTER_PATTERN.source, 'd');
+
+/**
+ * SKILL.md bytes whose frontmatter sets `disable-model-invocation: true`, or
+ * null when there is no frontmatter to edit. A top-level entry is replaced in
+ * place together with its indented value lines; a comment or blank line that
+ * ends the value stays where it is. Otherwise the entry goes last, before the
+ * closing delimiter, with the frontmatter's own line ending. Bytes outside
+ * the replaced lines are untouched. They pass through latin1, which maps each
+ * byte to one code unit, so the delimiters match without decoding the rest.
+ */
+export function manualOnlySkillMarkdown(bytes: Buffer): Buffer | null {
+  const source = bytes.toString('latin1');
+  const bom = source.startsWith('\u00ef\u00bb\u00bf') ? 3 : 0;
+  const span = FRONTMATTER_WITH_INDICES.exec(source.slice(bom))?.indices?.[1];
+  if (!span) return null;
+  const start = bom + span[0];
+  const end = bom + span[1];
+  const frontmatter = source.slice(start, end);
+  const lines = frontmatter.split('\n');
+  const at = lines.findIndex((line) => MANUAL_ONLY_ENTRY.test(line));
+  let edited: string;
+  if (at < 0) {
+    const eol = source[end] === '\r' ? '\r\n' : '\n';
+    edited = `${frontmatter}${eol}${MANUAL_ONLY_LINE}`;
+  } else {
+    const cr = lines[at]?.endsWith('\r') ? '\r' : '';
+    // The value runs through its last indented line that is not a comment;
+    // blank lines and comments between value lines belong to it.
+    let next = at + 1;
+    for (let index = at + 1; index < lines.length; index++) {
+      const line = lines[index] as string;
+      if (/^\s*$/.test(line)) continue;
+      if (!/^[ \t]/.test(line)) break;
+      if (!/^[ \t]+#/.test(line)) next = index + 1;
+    }
+    edited = [...lines.slice(0, at), `${MANUAL_ONLY_LINE}${cr}`, ...lines.slice(next)].join('\n');
+  }
+  return Buffer.from(source.slice(0, start) + edited + source.slice(end), 'latin1');
 }
 
 function parseRuleMarkdown(source: string): { metadata: RuleMetadata; content: string } {
@@ -359,6 +409,72 @@ function scanSkillBundle(dirPath: string, owner: Owner, inventory: LibraryInvent
       error: `Failed to parse skill "${name}": ${message}`,
     });
   }
+}
+
+/**
+ * A skill rendered manual-only: SKILL.md gains `disable-model-invocation:
+ * true` and the bundle gains the Codex policy that goes with it. The source
+ * directory is never written. The edit must leave every other frontmatter
+ * field as it parsed before, or the render fails instead of guessing.
+ */
+function manualOnlySkill(component: Component): Component {
+  const files = component.files ?? [];
+  const skill = files.find((file) => file.rel === SKILL_FILE);
+  if (!skill) throw new Error(`bundle has no ${SKILL_FILE}`);
+  const bytes = manualOnlySkillMarkdown(skill.bytes);
+  if (!bytes) throw new Error(`${SKILL_FILE} has no frontmatter`);
+  const expected = { ...skillFrontmatter(skill.bytes.toString('utf-8')), [MANUAL_ONLY_KEY]: true };
+  if (!isDeepStrictEqual(skillFrontmatter(bytes.toString('utf-8')), expected)) {
+    throw new Error(
+      `${MANUAL_ONLY_KEY} could not be set without changing other frontmatter fields; set it in the source instead`
+    );
+  }
+  const metadata = { ...component.metadata, [MANUAL_ONLY_KEY]: true };
+  return {
+    ...component,
+    metadata,
+    files: withCodexPolicy(
+      files.map((file) => (file === skill ? { ...file, bytes } : file)),
+      metadata
+    ),
+  };
+}
+
+/**
+ * The inventory one scope distributes, with each listed skill rendered
+ * manual-only. A skill already manual-only in its source is unchanged.
+ */
+export function withManualOnlySkills(
+  inventory: LibraryInventory,
+  ids: ReadonlySet<string>
+): LibraryInventory {
+  if (ids.size === 0) return inventory;
+  const components: Component[] = [];
+  const failed = [...inventory.failed];
+  for (const component of inventory.components) {
+    if (
+      component.type !== 'skills' ||
+      !ids.has(component.id) ||
+      component.metadata[MANUAL_ONLY_KEY] === true
+    ) {
+      components.push(component);
+      continue;
+    }
+    try {
+      components.push(manualOnlySkill(component));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failed.push({
+        type: 'skills',
+        id: component.id,
+        source: component.source,
+        path: path.join(component.path, SKILL_FILE),
+        error: `Cannot render skill "${component.id}" manual-only: ${message}`,
+        detail: 'manual-only',
+      });
+    }
+  }
+  return { ...inventory, components, failed };
 }
 
 const HOOK_FILE = 'hook.json';
