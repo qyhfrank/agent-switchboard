@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.26
+
 - Explicit project sync can create the manifest for a dedicated Antigravity MCP plugin. Use `asb sync -P <project> --approve-mcp` to grant project-local Claude Code approvals for selected servers. ASB retires its own approvals and manifests on deselection.
 
 ## 0.5.25
