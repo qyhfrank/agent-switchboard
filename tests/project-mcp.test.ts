@@ -444,6 +444,7 @@ test('project Claude approvals require an explicit request and cover only matchi
       await runSync({});
     });
     await runSync({ project });
+    await assert.rejects(runSync({ ...opts, sources: ['library'] }), /--source/);
     await runSync({ ...opts, dryRun: true });
     assert.equal(fs.readFileSync(settings, 'utf8'), JSON.stringify(prior));
     const report = await runSync(opts);
@@ -504,8 +505,12 @@ root_key = "mcpServers"
     await runSync({ project });
     assert.equal(fs.existsSync(manifest), false);
     projectMcp(project, ['alpha']);
+    await runSync({ project });
     const foreign = '{"disabled":true}';
     fs.writeFileSync(manifest, foreign);
+    await runSync({ project });
+    assert.equal(fs.readFileSync(manifest, 'utf8'), foreign);
+    projectMcp(project, []);
     await runSync({ project });
     assert.equal(fs.readFileSync(manifest, 'utf8'), foreign);
   });
@@ -526,6 +531,10 @@ test('project MCP approval does not activate a conflicting definition or escape 
     const host = projectHostPath(project, 'claude-code');
     fs.writeFileSync(host, JSON.stringify({ mcpServers: { alpha: { command: 'other' } } }));
     const opts = { project, approveMcp: true };
+    assert.equal((await runSync(opts)).exitCode, 1);
+    assert.equal(fs.existsSync(settings), false);
+    seedMcpLibrary(homes, { alpha: { command: 'alpha' }, beta: { command: 'beta' } });
+    projectMcp(project, ['alpha', 'beta']);
     assert.equal((await runSync(opts)).exitCode, 1);
     assert.equal(fs.existsSync(settings), false);
     fs.unlinkSync(host);

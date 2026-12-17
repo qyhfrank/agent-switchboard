@@ -22,7 +22,7 @@ import { preferHomeVar, sanitizeMcpName } from './dialects.js';
 import { hookGroupOwner, stripLegacyMarkerLines } from './hooks.js';
 import type { Component, HookEventMap, LibraryInventory } from './library.js';
 import { type NativePlanInput, type NativeWork, planNative } from './native.js';
-import type { Outcome } from './report.js';
+import { FAILING_OUTCOMES, type Outcome } from './report.js';
 import {
   applyKeysEdits,
   type BundleFile,
@@ -188,6 +188,7 @@ export interface ProjectPlanPolicy {
   /** `-P` named this root; a root detected in the cwd did not. */
   explicit: boolean;
   approveMcp?: boolean;
+  partialSources?: boolean;
 }
 
 export interface PlanInput {
@@ -3125,8 +3126,17 @@ export function planMcp(input: PlanInput): Action[] {
         .filter((slice) => slice.proven && slice.outcome === 'unchanged')
         .map((slice) => slice.id),
     ];
+    const activate = (content: string) =>
+      projectMcpActivation(
+        input,
+        app,
+        captured,
+        active,
+        content,
+        !slices.some((slice) => FAILING_OUTCOMES.has(slice.outcome))
+      );
     if (edits.length === 0) {
-      actions.push(...projectMcpActivation(input, app, captured, active, captured.content ?? ''));
+      actions.push(...activate(captured.content ?? ''));
       continue;
     }
 
@@ -3166,7 +3176,7 @@ export function planMcp(input: PlanInput): Action[] {
       expectedHash: captured.content !== null ? hashContent(captured.content) : null,
       keyEdits: { format: row.format, edits, baseContent: captured.content ?? '' },
     });
-    actions.push(...projectMcpActivation(input, app, captured, active, content));
+    actions.push(...activate(content));
   }
 
   return actions;
@@ -3177,7 +3187,8 @@ function projectMcpActivation(
   app: string,
   host: CapturedMcpHost,
   ids: string[],
-  content: string
+  content: string,
+  healthy: boolean
 ): Action[] {
   const { project, capture } = input;
   if (!project || !ids.length || (app !== 'agy' && app !== 'claude-code')) return [];
@@ -3211,6 +3222,7 @@ function projectMcpActivation(
         },
       ];
     }
+    if (!healthy || project.partialSources) return [];
     if (!project.explicit)
       return [
         {
@@ -3260,7 +3272,7 @@ function projectMcpActivation(
   const key = 'enabledMcpjsonServers';
   const address = (name: string) => [keyedArraySegment(key, '', name)];
   const managed = ids.filter((id) => input.owns?.(settings.path, address(id)));
-  const grant = project.explicit && project.approveMcp;
+  const grant = healthy && project.explicit && project.approveMcp;
   if (!grant && !managed.length) return [];
   const cfg = settings.config;
   if (

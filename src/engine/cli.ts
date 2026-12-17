@@ -1257,6 +1257,7 @@ function resolveScopes(
           collision: mode === 'exclusive' ? 'takeover' : overlay.distribution.project.collision,
           explicit: opts.project !== undefined,
           approveMcp: opts.approveMcp,
+          partialSources: Boolean(opts.sources?.length),
         }
       : undefined;
   return {
@@ -1274,6 +1275,10 @@ function resolveScopes(
 export async function runSync(opts: SyncOptions = {}, heldLock?: RunLock): Promise<Report> {
   const env = opts.env ?? process.env;
   const dryRun = opts.dryRun === true;
+  if (opts.approveMcp && opts.sources?.length)
+    throw new ConfigError(
+      '--approve-mcp grants project approvals and cannot be combined with --source'
+    );
   if (opts.approveMcp && !opts.project)
     throw new ConfigError('--approve-mcp requires -P <project>');
 

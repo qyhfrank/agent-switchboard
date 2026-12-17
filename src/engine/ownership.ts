@@ -678,6 +678,16 @@ export function reconcileOwnership(
         });
         continue;
       }
+      if (slice.shape === 'file' && slice.type === 'mcp' && !matches(slice, content)) {
+        result.push({
+          ...base,
+          op: 'none',
+          outcome: 'left-behind',
+          detail: 'modified',
+          reason: 'Plugin manifest differs from the generated file and was preserved',
+        });
+        continue;
+      }
       if (slice.shape === 'file' || slice.shape === 'region') {
         state.retiring.add(slot(slice));
         const next = slice.shape === 'region' ? mergeProjectRegion(content ?? '', '') : '';

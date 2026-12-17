@@ -549,7 +549,8 @@ whole-file writer.
 
 Run `asb sync -P <project> --approve-mcp` to approve selected Claude Code
 servers in that project's `.claude/settings.local.json`. Preview with
-`--dry-run`. Only use this in a trusted checkout. Claude grants approval by
+`--dry-run`. The approval applies to a whole project and cannot be combined with
+`--source`. Only use this in a trusted checkout. Claude grants approval by
 server name, so review changes to `.mcp.json` before opening a different
 branch. Plain sync does not grant new approvals. Local disabled entries and
 explicit `enableAllProjectMcpServers` settings take precedence. When a server
