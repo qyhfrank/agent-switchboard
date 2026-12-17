@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.25
+
 - Sync removes the unsupported MCP server `description` field from managed Codex entries, including existing project entries. Other applications keep their current mappings.
 
 ## 0.5.24
