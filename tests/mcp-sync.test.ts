@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -151,6 +152,63 @@ test('one selected server reaches every app in its own dialect', async () => {
       fs.readFileSync(mcpHostPath(homes, 'codex'), 'utf-8'),
       /\[mcp_servers\.alpha\]\ncommand = "npx"\nargs = \[ "-y", "alpha" \]\nenv\.TOKEN_NAME = "ALPHA_TOKEN"\n/
     );
+  });
+});
+
+test('sync removes stale MCP descriptions from Codex but keeps them in Trae CLI', async () => {
+  await withScratchHomes(async (homes) => {
+    installApps(homes, 'codex');
+    fs.mkdirSync(path.join(homes.agentsHome, '.trae', 'cli'), { recursive: true });
+    const server = { command: 'alpha', description: 'Alpha server' };
+    seedMcpLibrary(homes, { alpha: server });
+    selection(homes, ['codex', 'traecli'], ['alpha']);
+    seedHost(
+      homes,
+      'codex',
+      '[mcp_servers.alpha]\ncommand = "alpha"\ndescription = "Alpha server"\n'
+    );
+
+    const report = await runSync({});
+    assert.equal(report.exitCode, 0, JSON.stringify(report.entries));
+    assert.deepEqual(readMcpHost(homes, 'codex')?.alpha, { command: 'alpha' });
+    const trae = path.join(homes.agentsHome, '.trae', 'traecli.toml');
+    assert.deepEqual(parseToml(fs.readFileSync(trae, 'utf-8')).mcp_servers, { alpha: server });
+
+    const again = await runSync({});
+    assert.equal(again.exitCode, 0);
+    assert.equal(entryFor(again, { app: 'codex', id: 'alpha' })?.outcome, 'unchanged');
+  });
+});
+
+test('Codex accepts synced stdio and HTTP servers in strict mode', async (t) => {
+  await withScratchHomes(async (homes) => {
+    installApps(homes, 'codex');
+    seedMcpLibrary(homes, {
+      alpha: { ...ALPHA, description: 'Local server', env: { MODE: 'test' } },
+      beta: { url: 'https://example.com/mcp', description: 'Remote server' },
+    });
+    selection(homes, ['codex'], ['alpha', 'beta']);
+    const report = await runSync({});
+    assert.equal(report.exitCode, 0, JSON.stringify(report.entries));
+
+    assert.deepEqual(Object.keys(readMcpHost(homes, 'codex') ?? {}).sort(), ['alpha', 'beta']);
+    const result = spawnSync('codex', ['app-server', '--strict-config', '--print-startup-config'], {
+      cwd: homes.root,
+      env: {
+        PATH: process.env.PATH,
+        HOME: homes.agentsHome,
+        CODEX_HOME: detectDir(homes, 'codex'),
+      },
+      encoding: 'utf-8',
+      timeout: 10000,
+    });
+    if (result.error) {
+      if ('code' in result.error && result.error.code === 'ENOENT') {
+        return t.skip('Codex CLI is not installed');
+      }
+      throw result.error;
+    }
+    assert.equal(result.status, 0, result.stdout + result.stderr);
   });
 });
 

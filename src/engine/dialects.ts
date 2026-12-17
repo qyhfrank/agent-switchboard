@@ -627,6 +627,12 @@ export function traeServer(server: McpServerValue): McpServerValue {
   return rest;
 }
 
+/** Codex rejects the library's server description in strict config mode. */
+export function codexServer(server: McpServerValue): McpServerValue | null {
+  const { description: _description, ...rest } = server;
+  return tomlServer(rest);
+}
+
 const CODEX_KEY_ORDER: readonly string[] = [
   'command',
   'args',
@@ -682,7 +688,7 @@ function stringMap(value: unknown): Record<string, string> | undefined {
  * The result is exactly what `renderCodexTable` serializes and what parsing
  * that table back yields, so a slice compares equal across a round trip.
  */
-export function codexServer(server: McpServerValue): McpServerValue | null {
+export function tomlServer(server: McpServerValue): McpServerValue | null {
   if (server.type === 'sse') return null;
   const value: McpServerValue = {};
   for (const key of CODEX_KEY_ORDER) {
