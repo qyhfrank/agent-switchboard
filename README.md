@@ -545,6 +545,23 @@ Writers preserve unrelated bytes in shared JSON, JSONC, YAML, and TOML hosts.
 They cannot restore comments or formatting already removed by an earlier
 whole-file writer.
 
+### Project MCP activation
+
+Run `asb sync -P <project> --approve-mcp` to approve selected Claude Code
+servers in that project's `.claude/settings.local.json`. Preview with
+`--dry-run`. Only use this in a trusted checkout. Claude grants approval by
+server name, so review changes to `.mcp.json` before opening a different
+branch. Plain sync does not grant new approvals. Local disabled entries and
+explicit `enableAllProjectMcpServers` settings take precedence. When a server
+leaves the selection, ASB removes only the approvals it added.
+
+For a custom `[targets.agy.mcp]` destination at
+`.agents/plugins/asb/mcp_config.json` or `.agents/plugins/asb-mcp/mcp_config.json`,
+`asb sync -P <project>` creates a missing Antigravity plugin manifest beside
+the selected servers. Use the shorter directory to leave room for tool names.
+ASB preserves existing manifests and refuses to activate a directory with
+unrelated files or servers. It retires its own manifest with the last server.
+
 ## Project configuration
 
 Run `asb init` in a repository to write a commented `.asb.toml` scaffold. Every

@@ -525,8 +525,8 @@ export type KeysFormat = 'json' | 'toml' | 'yaml';
 const KEYED_ARRAY_PREFIX = '@array:';
 
 /**
- * One persisted identity segment. Percent encoding keeps the grammar
- * unambiguous for component ids containing `:`, `@`, `=`, or `]`.
+ * One persisted identity segment.
+ * An empty field addresses a string by its own value. Encoding keeps ids containing `:`, `@`, `=`, or `]` unambiguous.
  */
 export function keyedArraySegment(key: string, field: string, identity: string): string {
   return `${KEYED_ARRAY_PREFIX}${encodeURIComponent(key)}[${encodeURIComponent(field)}=${encodeURIComponent(identity)}]`;
@@ -540,7 +540,7 @@ interface KeyedArrayAddress {
 
 function parseKeyedArraySegment(segment: string): KeyedArrayAddress | null {
   if (!segment.startsWith(KEYED_ARRAY_PREFIX)) return null;
-  const match = /^@array:([^[]+)\[([^=\]]+)=([^\]]*)\]$/.exec(segment);
+  const match = /^@array:([^[]+)\[([^=\]]*)=([^\]]*)\]$/.exec(segment);
   if (!match) return null;
   try {
     return {
@@ -553,6 +553,13 @@ function parseKeyedArraySegment(segment: string): KeyedArrayAddress | null {
   }
 }
 
+function memberIdentity(member: unknown, field: string): unknown {
+  if (!field) return member;
+  return member !== null && typeof member === 'object' && !Array.isArray(member)
+    ? (member as Record<string, unknown>)[field]
+    : undefined;
+}
+
 export function keyedArrayProblem(
   root: Record<string, unknown>,
   key: string,
@@ -563,10 +570,10 @@ export function keyedArrayProblem(
   if (!Array.isArray(value)) return `${key} is not an array`;
   const seen = new Set<string>();
   for (const member of value) {
-    if (member === null || typeof member !== 'object' || Array.isArray(member)) {
+    if (field && (member === null || typeof member !== 'object' || Array.isArray(member))) {
       return `${key} contains a member that is not an object`;
     }
-    const identity = (member as Record<string, unknown>)[field];
+    const identity = memberIdentity(member, field);
     if (typeof identity !== 'string' || identity.length === 0) {
       return `${key} contains a member missing identity field "${field}"`;
     }
@@ -664,11 +671,7 @@ export function valueAtKeyPath(
       const members = (current as Record<string, unknown>)[address.key];
       if (!Array.isArray(members)) return undefined;
       current = members.find(
-        (member) =>
-          member !== null &&
-          typeof member === 'object' &&
-          !Array.isArray(member) &&
-          (member as Record<string, unknown>)[address.field] === address.identity
+        (member) => memberIdentity(member, address.field) === address.identity
       );
       continue;
     }
@@ -834,11 +837,7 @@ function applyJsonEdits(content: string, edits: readonly KeysEdit[]): string {
       const members = parsed.root[address.key] as unknown[] | undefined;
       const index =
         members?.findIndex(
-          (member) =>
-            member !== null &&
-            typeof member === 'object' &&
-            !Array.isArray(member) &&
-            (member as Record<string, unknown>)[address.field] === address.identity
+          (member) => memberIdentity(member, address.field) === address.identity
         ) ?? -1;
       if (edit.remove) {
         if (index < 0) continue;
@@ -848,10 +847,13 @@ function applyJsonEdits(content: string, edits: readonly KeysEdit[]): string {
         );
         continue;
       }
-      if (edit.value === null || typeof edit.value !== 'object' || Array.isArray(edit.value)) {
+      if (
+        address.field &&
+        (edit.value === null || typeof edit.value !== 'object' || Array.isArray(edit.value))
+      ) {
         throw new Error(`${address.key} member "${address.identity}" is not an object`);
       }
-      const identity = (edit.value as Record<string, unknown>)[address.field];
+      const identity = memberIdentity(edit.value, address.field);
       if (identity !== address.identity) {
         throw new Error(
           `${address.key} member identity must be ${address.field}="${address.identity}"`

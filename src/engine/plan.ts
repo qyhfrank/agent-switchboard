@@ -35,6 +35,7 @@ import {
   keyedArraySegment,
   legacyDedicatedRulesPath,
   mergeProjectRegion,
+  parseStructured,
   projectRegion,
   sliceHash,
   type TargetFile,
@@ -122,6 +123,7 @@ export interface SyncCapture {
   mcp: Record<string, CapturedMcpHost>;
   /** Global Codex TOML captured separately from the project MCP host. */
   projectTrust?: CapturedMcpHost;
+  agyPlugin?: { marker: string; dedicated: boolean };
   /** User-scope settings document per app id with a settings row. */
   settings: Record<string, CapturedMcpHost>;
 }
@@ -176,6 +178,7 @@ export interface Action {
   members?: string[];
   /** Project-triggered work outside the project root (Codex trust). */
   projectAction?: boolean;
+  mcpActivation?: { ids: string[]; host: string; hash: string };
 }
 
 export interface ProjectPlanPolicy {
@@ -184,6 +187,7 @@ export interface ProjectPlanPolicy {
   collision: 'warn-skip' | 'error' | 'takeover';
   /** `-P` named this root; a root detected in the cwd did not. */
   explicit: boolean;
+  approveMcp?: boolean;
 }
 
 export interface PlanInput {
@@ -3115,7 +3119,16 @@ export function planMcp(input: PlanInput): Action[] {
       else wrote.push(slice.id);
     }
 
-    if (edits.length === 0) continue;
+    const active = [
+      ...wrote,
+      ...slices
+        .filter((slice) => slice.proven && slice.outcome === 'unchanged')
+        .map((slice) => slice.id),
+    ];
+    if (edits.length === 0) {
+      actions.push(...projectMcpActivation(input, app, captured, active, captured.content ?? ''));
+      continue;
+    }
 
     let content: string;
     try {
@@ -3153,9 +3166,156 @@ export function planMcp(input: PlanInput): Action[] {
       expectedHash: captured.content !== null ? hashContent(captured.content) : null,
       keyEdits: { format: row.format, edits, baseContent: captured.content ?? '' },
     });
+    actions.push(...projectMcpActivation(input, app, captured, active, content));
   }
 
   return actions;
+}
+
+function projectMcpActivation(
+  input: PlanInput,
+  app: string,
+  host: CapturedMcpHost,
+  ids: string[],
+  content: string
+): Action[] {
+  const { project, capture } = input;
+  if (!project || !ids.length || (app !== 'agy' && app !== 'claude-code')) return [];
+  const root = project.root;
+  const activation = { ids, host: host.path, hash: hashContent(content) };
+  if (app === 'agy' && capture.agyPlugin) {
+    const { marker, dedicated } = capture.agyPlugin;
+    const target = capture.targets[marker];
+    const manifest = `${JSON.stringify({ name: path.basename(path.dirname(marker)) })}\n`;
+    const base = { app, type: 'mcp', id: null, path: marker };
+    if (target.exists) {
+      if (!input.owns?.(marker)) return [];
+      if (target.content !== manifest)
+        return [
+          {
+            ...base,
+            op: 'none',
+            outcome: 'conflict',
+            detail: 'foreign',
+            reason: 'Preserved a modified plugin manifest',
+          },
+        ];
+      return [
+        {
+          ...base,
+          op: 'none',
+          outcome: 'unchanged',
+          mcpActivation: activation,
+          content: manifest,
+          root,
+        },
+      ];
+    }
+    if (!project.explicit)
+      return [
+        {
+          ...base,
+          op: 'none',
+          outcome: 'skipped',
+          detail: 'ambient-project',
+          reason: 'Name the project with -P to activate its MCP plugin',
+        },
+      ];
+    const doc = parseStructured(content, 'json').root;
+    if (
+      !dedicated ||
+      !doc ||
+      Object.keys(doc).some((k) => k !== 'mcpServers') ||
+      !isPlainObject(doc.mcpServers) ||
+      Object.keys(doc.mcpServers).some((name) => !ids.includes(name))
+    )
+      return [
+        {
+          ...base,
+          op: 'none',
+          outcome: 'conflict',
+          detail: 'foreign',
+          reason: 'Refusing to activate a plugin with unrelated files or servers',
+        },
+      ];
+    return [
+      {
+        ...base,
+        op: 'write',
+        outcome: 'written',
+        detail: 'created',
+        content: manifest,
+        root,
+        expectedHash: null,
+        expectedLinkTarget: null,
+        requiresPaths: [host.path],
+        mcpActivation: activation,
+      },
+    ];
+  }
+  if (app !== 'claude-code') return [];
+  const settings = capture.hooks[app];
+  if (!settings) return [];
+  const base = { app, type: 'mcp', id: null, path: settings.path };
+  const key = 'enabledMcpjsonServers';
+  const address = (name: string) => [keyedArraySegment(key, '', name)];
+  const managed = ids.filter((id) => input.owns?.(settings.path, address(id)));
+  const grant = project.explicit && project.approveMcp;
+  if (!grant && !managed.length) return [];
+  const cfg = settings.config;
+  if (
+    !cfg ||
+    settings.escapes ||
+    keyedArrayProblem(cfg, key, '') ||
+    keyedArrayProblem(cfg, 'disabledMcpjsonServers', '')
+  )
+    return [
+      {
+        ...base,
+        op: 'none',
+        outcome: 'failed',
+        reason: 'Cannot safely merge Claude MCP approvals into local settings',
+      },
+    ];
+  const enabled = new Set((cfg[key] as string[] | undefined) ?? []);
+  const disabled = new Set((cfg.disabledMcpjsonServers as string[] | undefined) ?? []);
+  const add =
+    grant && cfg.enableAllProjectMcpServers === undefined
+      ? ids.filter((name) => !enabled.has(name) && !disabled.has(name))
+      : [];
+  const owned = [...new Set([...managed.filter((id) => enabled.has(id)), ...add])];
+  if (!owned.length) return [];
+  const mcpActivation = { ...activation, ids: owned };
+  if (!add.length) return [{ ...base, op: 'none', outcome: 'unchanged', mcpActivation, root }];
+  const edits = add.map((name) => ({ keyPath: address(name), value: name }));
+  const baseContent = settings.content ?? '';
+  try {
+    return [
+      {
+        ...base,
+        op: 'write',
+        outcome: 'written',
+        reason: `approve ${add.join(', ')}`,
+        content: applyKeysEdits(baseContent, 'json', edits),
+        root,
+        expectedHash: settings.content === null ? null : hashContent(settings.content),
+        expectedLinkTarget: null,
+        keyEdits: { format: 'json', edits, baseContent },
+        requiresPaths: [host.path],
+        mcpActivation,
+      },
+    ];
+  } catch (error) {
+    return [
+      {
+        ...base,
+        op: 'none',
+        outcome: 'failed',
+        detail: 'parse-error',
+        reason: error instanceof Error ? error.message : String(error),
+      },
+    ];
+  }
 }
 
 /**
@@ -3444,6 +3604,9 @@ export function groupKeyActions(actions: readonly Action[]): Action[] {
     grouped[index] = {
       ...first,
       type: first.type === action.type ? first.type : null,
+      ...(action.mcpActivation
+        ? { mcpActivation: action.mcpActivation, expectedLinkTarget: null }
+        : {}),
       id: null,
       reason: [first.reason, action.reason].filter(Boolean).join('; ') || undefined,
       content,

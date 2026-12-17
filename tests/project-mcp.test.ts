@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { runSync } from '../src/engine/cli.js';
+import { parseCliArgs, runSync } from '../src/engine/cli.js';
+import { seedHook } from './helpers/hooks.js';
 import {
   inCwd,
   installApps,
@@ -417,5 +418,146 @@ test('a key two Trae apps share outlives the first of them and goes with the las
 
     assert.equal(third.exitCode, 0, JSON.stringify(third.entries, null, 2));
     assert.deepEqual(projectServers(project, 'trae'), {});
+  });
+});
+
+test('project Claude approvals require an explicit request and cover only matching selected servers', async () => {
+  await withScratchHomes(async (homes) => {
+    const project = path.join(homes.root, 'project');
+    const settings = path.join(project, '.claude', 'settings.local.json');
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    installApps(homes, 'claude-code');
+    seedMcpLibrary(homes, { alpha: { command: 'alpha' }, beta: { command: 'beta' } });
+    writeUserConfig(homes, '[applications]\nenabled = ["claude-code"]\n');
+    projectMcp(project, ['alpha', 'beta']);
+    const host = projectHostPath(project, 'claude-code');
+    fs.writeFileSync(host, JSON.stringify({ mcpServers: { foreign: { command: 'foreign' } } }));
+    const prior = {
+      enabledMcpjsonServers: ['existing'],
+      disabledMcpjsonServers: ['beta'],
+      env: { KEEP: 'yes' },
+    };
+    fs.writeFileSync(settings, JSON.stringify(prior));
+    const opts = { project, approveMcp: true };
+    await inCwd(project, async () => {
+      await assert.rejects(runSync({ approveMcp: true }), /-P/);
+      await runSync({});
+    });
+    await runSync({ project });
+    await runSync({ ...opts, dryRun: true });
+    assert.equal(fs.readFileSync(settings, 'utf8'), JSON.stringify(prior));
+    const report = await runSync(opts);
+    assert.equal(report.exitCode, 0, JSON.stringify(report.entries));
+    assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')), {
+      ...prior,
+      enabledMcpjsonServers: ['existing', 'alpha'],
+    });
+    assert.equal(
+      (await runSync(opts)).entries.some((e) => e.outcome === 'written'),
+      false
+    );
+    projectMcp(project, []);
+    await runSync({ project });
+    assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')), prior);
+    projectMcp(project, ['alpha']);
+    fs.writeFileSync(settings, '{"enabledMcpjsonServers": false}');
+    assert.equal((await runSync(opts)).exitCode, 1);
+    assert.equal(fs.readFileSync(settings, 'utf8'), '{"enabledMcpjsonServers": false}');
+  });
+});
+
+test('project Antigravity MCP activates a dedicated plugin without enabling unrelated files', async () => {
+  await withScratchHomes(async (homes) => {
+    const project = path.join(homes.root, 'project');
+    const dir = path.join(project, '.agents', 'plugins', 'asb');
+    const manifest = path.join(dir, 'plugin.json');
+    fs.mkdirSync(dir, { recursive: true });
+    seedMcpLibrary(homes, { alpha: { command: 'alpha' } });
+    writeUserConfig(
+      homes,
+      `[applications]
+enabled = ["agy"]
+assume_installed = ["agy"]
+[targets.agy.mcp]
+format = "json"
+config_path = "~/.gemini/config/mcp_config.json"
+project_config_path = ".agents/plugins/asb/mcp_config.json"
+root_key = "mcpServers"
+`
+    );
+    projectMcp(project, ['alpha']);
+    await inCwd(project, async () => {
+      await runSync({});
+    });
+    assert.equal(fs.existsSync(manifest), false);
+    const hooks = path.join(dir, 'hooks.json');
+    fs.writeFileSync(hooks, '{}');
+    assert.equal((await runSync({ project })).exitCode, 1);
+    assert.equal(fs.existsSync(manifest), false);
+    fs.unlinkSync(hooks);
+    await runSync({ project, dryRun: true });
+    assert.equal(fs.existsSync(manifest), false);
+    const report = await runSync({ project });
+    assert.equal(report.exitCode, 0, JSON.stringify(report.entries));
+    assert.equal(JSON.parse(fs.readFileSync(manifest, 'utf8')).name, 'asb');
+    projectMcp(project, []);
+    await runSync({ project });
+    assert.equal(fs.existsSync(manifest), false);
+    projectMcp(project, ['alpha']);
+    const foreign = '{"disabled":true}';
+    fs.writeFileSync(manifest, foreign);
+    await runSync({ project });
+    assert.equal(fs.readFileSync(manifest, 'utf8'), foreign);
+  });
+});
+
+test('project MCP approval does not activate a conflicting definition or escape the project', async () => {
+  await withScratchHomes(async (homes) => {
+    const project = path.join(homes.root, 'project');
+    const settings = path.join(project, '.claude', 'settings.local.json');
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    installApps(homes, 'claude-code');
+    seedMcpLibrary(homes, { alpha: { command: 'alpha' } });
+    writeUserConfig(
+      homes,
+      '[applications]\nenabled=["claude-code"]\n[distribution.project]\ncollision="warn-skip"\n'
+    );
+    projectMcp(project, ['alpha']);
+    const host = projectHostPath(project, 'claude-code');
+    fs.writeFileSync(host, JSON.stringify({ mcpServers: { alpha: { command: 'other' } } }));
+    const opts = { project, approveMcp: true };
+    assert.equal((await runSync(opts)).exitCode, 1);
+    assert.equal(fs.existsSync(settings), false);
+    fs.unlinkSync(host);
+    const outside = path.join(homes.root, 'outside.json');
+    fs.writeFileSync(outside, '{}');
+    fs.symlinkSync(outside, settings);
+    assert.equal((await runSync(opts)).exitCode, 1);
+    assert.equal(fs.readFileSync(outside, 'utf8'), '{}');
+  });
+});
+
+test('Claude approvals and project hooks share one settings update', async () => {
+  await withScratchHomes(async (homes) => {
+    const project = path.join(homes.root, 'project');
+    fs.mkdirSync(project);
+    installApps(homes, 'claude-code');
+    seedMcpLibrary(homes, { alpha: { command: 'alpha' }, beta: { command: 'beta' } });
+    seedHook(homes, 'local', { Stop: [{ hooks: [{ type: 'command', command: 'echo done' }] }] });
+    writeUserConfig(homes, '[applications]\nenabled=["claude-code"]\n');
+    projectMcp(project, ['alpha', 'beta'], '[hooks]\nenabled=["local"]\n');
+    const invocation = parseCliArgs(['sync', '-P', project, '--approve-mcp']);
+    assert.equal(invocation.command, 'sync');
+    const report = await runSync(invocation.options);
+    assert.equal(report.exitCode, 0, JSON.stringify(report.entries));
+    const settings = path.join(project, '.claude', 'settings.local.json');
+    const read = () => JSON.parse(fs.readFileSync(settings, 'utf8'));
+    assert.deepEqual(read().enabledMcpjsonServers, ['alpha', 'beta']);
+    assert.equal(read().hooks.Stop.length, 1);
+    projectMcp(project, ['beta']);
+    const retired = await runSync({ project });
+    assert.equal(retired.exitCode, 0, JSON.stringify(retired.entries));
+    assert.deepEqual(read().enabledMcpjsonServers, ['beta']);
+    assert.equal(read().hooks?.Stop, undefined);
   });
 });

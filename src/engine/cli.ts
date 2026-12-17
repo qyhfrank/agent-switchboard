@@ -139,6 +139,7 @@ import {
  */
 
 export interface SyncOptions {
+  approveMcp?: boolean;
   dryRun?: boolean;
   apps?: readonly string[];
   types?: readonly string[];
@@ -450,6 +451,24 @@ function captureFor(
       }
     }
     capture.mcp[appId] = captured;
+    if (
+      project &&
+      appId === 'agy' &&
+      path.dirname(path.dirname(hostPath)) === path.join(project.root, '.agents/plugins') &&
+      path.basename(hostPath) === 'mcp_config.json' &&
+      ['asb', 'asb-mcp'].includes(path.basename(path.dirname(hostPath)))
+    ) {
+      const dir = path.dirname(hostPath);
+      const marker = path.join(dir, 'plugin.json');
+      captureFile(project.root, marker, true);
+      const files = captured.escapes ? null : !fs.existsSync(dir) ? [] : listTargetFiles(dir);
+      capture.agyPlugin = {
+        marker,
+        dedicated:
+          files?.every((file) => file.rel === 'mcp_config.json' || file.rel === 'plugin.json') ===
+          true,
+      };
+    }
   }
   // App settings: user scope only, so a project run leaves them alone.
   for (const appId of config.project ? [] : config.apps.enabled) {
@@ -647,6 +666,20 @@ export function executeAction(action: Action, project?: ProjectGuard): ActionEnt
       return toEntry(action);
     }
 
+    if (action.mcpActivation) {
+      const { host, hash } = action.mcpActivation;
+      try {
+        if (
+          action.app === 'agy' &&
+          fs.readdirSync(path.dirname(host)).some((name) => name !== path.basename(host))
+        )
+          return failure('conflict', 'foreign', 'The plugin directory contains unrelated files');
+        if (!fs.lstatSync(host).isFile() || hashContent(fs.readFileSync(host)) !== hash)
+          return failure('conflict', 'foreign', 'MCP definition changed before activation');
+      } catch {
+        return failure('failed', 'read-error', 'Cannot verify MCP definition before activation');
+      }
+    }
     let live: string | null = null;
     try {
       if (action.expectedLinkTarget !== undefined) {
@@ -700,7 +733,9 @@ function reconcile(
     const slotKey = `${action.app}\0${action.type}`;
     const slot = failed.get(slotKey) ?? NO_FAILURES;
 
-    const blocker = action.requires?.find((id) => slot.has(id));
+    const blocker = action.requires?.find(
+      (id) => slot.has(id) || (action.type === null && failed.get(`${action.app}\0hooks`)?.has(id))
+    );
     const pathBlocker = action.requiresPaths?.find((required) => failedPaths.has(required));
     if (blocker !== undefined || pathBlocker !== undefined) {
       entries.push({
@@ -1221,6 +1256,7 @@ function resolveScopes(
           mode,
           collision: mode === 'exclusive' ? 'takeover' : overlay.distribution.project.collision,
           explicit: opts.project !== undefined,
+          approveMcp: opts.approveMcp,
         }
       : undefined;
   return {
@@ -1238,6 +1274,8 @@ function resolveScopes(
 export async function runSync(opts: SyncOptions = {}, heldLock?: RunLock): Promise<Report> {
   const env = opts.env ?? process.env;
   const dryRun = opts.dryRun === true;
+  if (opts.approveMcp && !opts.project)
+    throw new ConfigError('--approve-mcp requires -P <project>');
 
   const {
     base,
@@ -1442,9 +1480,10 @@ export async function runSync(opts: SyncOptions = {}, heldLock?: RunLock): Promi
         ...planCommands(planInput),
         ...planAgents(planInput),
         ...planSkills(planInput),
+        ...mcpActions.filter((action) => !action.mcpActivation),
         ...planHooks(planInput),
+        ...mcpActions.filter((action) => action.mcpActivation),
         ...(userPhase ? planAppSettings(planInput) : []),
-        ...mcpActions,
         // Project trust is written for a repository, from an explicit root:
         // the user phase has no project to trust.
         ...(project ? planCodexProjectTrust(planInput, mcpActions) : []),
@@ -2259,11 +2298,15 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
   registerScopeFlags(
     program
       .command('sync')
+      .option('--approve-mcp', 'approve ASB-selected Claude MCP servers in a named project (-P)')
       .description(
         'reconcile every installed app: user scope from the selection file, then the project increment'
       )
   ).action((_args: unknown, cmd: Command) => {
-    parsed = { command: 'sync', options: scopeOptions(cmd) };
+    parsed = {
+      command: 'sync',
+      options: { ...scopeOptions(cmd), ...(cmd.opts().approveMcp ? { approveMcp: true } : {}) },
+    };
   });
 
   registerScopeFlags(

@@ -236,6 +236,29 @@ export function desiredSlices(input: PlanInput, actions: readonly Action[]): Own
       }
     }
   }
+  for (const action of actions) {
+    const { app, path: target, root, mcpActivation } = action;
+    if (!mcpActivation || !app || !target || !root) continue;
+    const refs = components(app, 'mcp')
+      .filter((c) => mcpActivation.ids.includes(c.id))
+      .map(reference);
+    const common = { app, type: 'mcp' as const, path: target, root };
+    if (app === 'agy' && action.content) {
+      add({ ...common, id: null, shape: 'file', hash: hashContent(action.content), refs });
+    } else if (app === 'claude-code') {
+      for (const ref of refs) {
+        add({
+          ...common,
+          id: ref.id,
+          refs: [ref],
+          shape: 'key',
+          format: 'json',
+          keyPath: [keyedArraySegment('enabledMcpjsonServers', '', ref.id)],
+          hash: sliceHash(ref.id),
+        });
+      }
+    }
+  }
   for (const destination of skillDestinations(input)) {
     for (const component of inventory.components) {
       if (component.type !== 'skills' || !destination.selected.includes(component.id)) continue;
