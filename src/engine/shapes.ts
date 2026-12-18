@@ -417,6 +417,26 @@ function pruneEmptyParents(bundleRoot: string, rel: string): void {
 }
 
 /**
+ * Delete `from` and each parent while it is empty, stopping after `boundary`
+ * or at the first directory still holding anything. Outside `boundary`
+ * nothing is touched.
+ */
+export function pruneEmptyAncestors(from: string, boundary: string): void {
+  const stop = path.resolve(boundary);
+  let dir = path.resolve(from);
+  while (dir === stop || dir.startsWith(`${stop}${path.sep}`)) {
+    try {
+      if (fs.readdirSync(dir).length > 0) return;
+      fs.rmdirSync(dir);
+    } catch {
+      return;
+    }
+    if (dir === stop) return;
+    dir = path.dirname(dir);
+  }
+}
+
+/**
  * Reconcile an owned bundle directory to the desired file set: write files
  * whose bytes or mode differ (atomic, preserving executable modes), delete
  * exactly the stale rels the caller's ownership record names, and prune

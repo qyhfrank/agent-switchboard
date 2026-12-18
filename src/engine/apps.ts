@@ -145,6 +145,13 @@ export interface HooksTargetRow {
   /** Import the user hook map from this row's host document. */
   importable?: boolean;
   /**
+   * Native hook grammar. `antigravity` renders each hook's own
+   * `dialects.antigravity` variant as a named entry of the `hooks.json` at
+   * `path`, inside a plugin directory asb activates with a `plugin.json`
+   * beside it; hooks without that variant are skipped, never translated.
+   */
+  dialect?: 'antigravity';
+  /**
    * Reported alongside a write when the app gates newly written hooks behind
    * its own review step, so a distribution that lands is not mistaken for one
    * that runs.
@@ -824,6 +831,24 @@ function compileCustomRow(id: string, spec: CustomTargetSpec, homes: Homes): App
             projectDir: (root: string) => path.resolve(root, skills.project_parent_dir as string),
           }
         : {}),
+    };
+  }
+  if (spec.hooks) {
+    const hooks = spec.hooks;
+    const projectDir = hooks.project_plugin_dir;
+    // The plugin directory is the containment root: asb writes nothing outside it.
+    row.hooks = {
+      root: (homes) => customPath(hooks.plugin_dir, homes),
+      path: (homes) => path.join(customPath(hooks.plugin_dir, homes), 'hooks.json'),
+      bundleDir: (homes) => path.join(customPath(hooks.plugin_dir, homes), 'bundles'),
+      ...(projectDir
+        ? {
+            projectPath: (root: string) => path.resolve(root, projectDir, 'hooks.json'),
+            projectBundleDir: (root: string) => path.resolve(root, projectDir, 'bundles'),
+          }
+        : {}),
+      deleteWhenEmpty: true,
+      dialect: hooks.dialect,
     };
   }
   if (spec.mcp) {

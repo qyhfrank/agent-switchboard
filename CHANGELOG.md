@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Hooks can reach Antigravity CLI. A custom `[targets.<id>.hooks]` cell with `dialect = "antigravity"` and `plugin_dir` (plus an optional `project_plugin_dir`) names a dedicated plugin directory, where ASB writes each selected hook as a named entry in `hooks.json`, copies bundles to `bundles/<id>/` with relative `./bundles/<id>` command paths, and creates `plugin.json`. Hooks reach Antigravity only through a native `dialects.antigravity` variant in the hook file, and a hook file may now define only that variant. Claude-style hooks are reported as skipped for Antigravity instead of translated. ASB retires its entries, bundles, manifest and the empty directory on deselection, and preserves entries and files it did not write. Cursor gets no hooks target, because Cursor's agent already loads Claude Code's hooks.
+- Sync retires a stale managed entry from a hooks or MCP host file even while another selected hook or server is reported as unsupported for that application. Before, any unsupported component on the same file kept every retired entry in place.
+
 ## 0.5.26
 
 - Explicit project sync can create the manifest for a dedicated Antigravity MCP plugin. Use `asb sync -P <project> --approve-mcp` to grant project-local Claude Code approvals for selected servers. ASB retires its own approvals and manifests on deselection.

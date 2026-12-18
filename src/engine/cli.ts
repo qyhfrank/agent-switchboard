@@ -50,6 +50,7 @@ import {
 } from './ownership.js';
 import {
   type Action,
+  antigravityManifest,
   type CapturedHookApp,
   type CapturedMcpHost,
   type ExplainSlice,
@@ -103,6 +104,7 @@ import {
   legacyDedicatedRulesPath,
   listTargetFiles,
   parseStructured,
+  pruneEmptyAncestors,
   removeBundleSlice,
   removeManagedFile,
   resolveWritePath,
@@ -391,6 +393,19 @@ function captureFor(
       }
     }
     capture.hooks[appId] = captured;
+    if (row.dialect === 'antigravity') {
+      const dir = path.dirname(configPath);
+      captureFile(root, antigravityManifest(configPath).path, true);
+      const list = (target: string): string[] | null => {
+        try {
+          return fs.readdirSync(target).filter((name) => !name.startsWith('.'));
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : null;
+        }
+      };
+      captured.pluginEntries = list(dir);
+      captured.pluginBundles = list(row.bundleDir(config.homes));
+    }
 
     // Every hook the library defines could have a bundle sitting there, so
     // each one is measured whether it is selected or not: that is what tells
@@ -663,6 +678,9 @@ export function executeAction(action: Action, project?: ProjectGuard): ActionEnt
         );
       }
 
+      if (action.op === 'remove' && action.pruneDir) {
+        pruneEmptyAncestors(path.dirname(action.path), action.pruneDir);
+      }
       return toEntry(action);
     }
 
@@ -714,6 +732,9 @@ export function executeAction(action: Action, project?: ProjectGuard): ActionEnt
       const message = error instanceof Error ? error.message : String(error);
       return failure('failed', 'write-error', message);
     }
+  }
+  if (action.op === 'remove' && action.pruneDir && action.path) {
+    pruneEmptyAncestors(path.dirname(action.path), action.pruneDir);
   }
 
   return toEntry(action);
@@ -1014,6 +1035,9 @@ function userSurfaces(
       const bundleDir = row.hooks.bundleDir(base.homes);
       dirs.push(bundleDir);
       paths.push(row.hooks.path(base.homes), ...children(bundleDir));
+      if (row.hooks.dialect === 'antigravity') {
+        paths.push(antigravityManifest(row.hooks.path(base.homes)).path);
+      }
     }
     for (const type of ['commands', 'agents'] as const) {
       const entry = row[type];
@@ -1124,6 +1148,9 @@ function userLeafOnProjectCell(
     if (row.skills?.projectDir) cells.push(row.skills.projectDir(root));
     if (row.hooks?.projectPath) cells.push(row.hooks.projectPath(root));
     if (row.hooks?.projectBundleDir) cells.push(row.hooks.projectBundleDir(root));
+    if (row.hooks?.projectPath && row.hooks.dialect === 'antigravity') {
+      cells.push(antigravityManifest(row.hooks.projectPath(root)).path);
+    }
     if (row.mcp?.projectPath) cells.push(row.mcp.projectPath(root));
   }
   if (AGENTS_SKILLS_UNION.participates(overlay.apps.enabled, projectAppRows(overlayTable, root))) {

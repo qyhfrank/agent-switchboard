@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { parse as tomlParse, stringify as tomlStringify } from '@iarna/toml';
 import { parse as yamlParse, stringify as yamlStringify } from 'yaml';
-import type { Component, HookEventMap, HookGroup, HookHandler } from './library.js';
+import type {
+  AntigravityHookSpec,
+  Component,
+  HookEventMap,
+  HookGroup,
+  HookHandler,
+} from './library.js';
 import { tomlKey } from './shapes.js';
 
 /**
@@ -377,6 +383,97 @@ export function preferHomeVar(command: string, home: string = os.homedir()): str
   if (root.length === 0) return command;
   const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return command.replace(new RegExp(`(^|[\\s"'\`=(:;&|<>])${escaped}/`, 'g'), '$1$HOME/');
+}
+
+const HOOK_DIR_PLACEHOLDERS = [
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder
+  '${HOOK_DIR}',
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder
+  '${CLAUDE_PLUGIN_ROOT}/hooks',
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder
+  '${CLAUDE_PLUGIN_ROOT}\\hooks',
+  '$env:CLAUDE_PLUGIN_ROOT\\hooks',
+];
+
+/** A library command with its bundle-directory placeholders pointing at `bundleDir`. */
+export function resolveHookDir(command: string, bundleDir: string | undefined): string {
+  if (!bundleDir) return command;
+  return HOOK_DIR_PLACEHOLDERS.reduce(
+    (resolved, placeholder) => resolved.replaceAll(placeholder, bundleDir),
+    command
+  );
+}
+
+/** Antigravity events whose arrays list handlers directly. */
+export const ANTIGRAVITY_FLAT_EVENTS = [
+  'SessionStart',
+  'PreInvocation',
+  'PostInvocation',
+  'Stop',
+] as const;
+/** Antigravity tool events whose arrays hold matcher groups. */
+export const ANTIGRAVITY_GROUPED_EVENTS = ['PreToolUse', 'PostToolUse'] as const;
+
+const ANTIGRAVITY_EVENTS: ReadonlyMap<string, 'flat' | 'grouped'> = new Map([
+  ...ANTIGRAVITY_FLAT_EVENTS.map((event) => [event, 'flat'] as const),
+  ...ANTIGRAVITY_GROUPED_EVENTS.map((event) => [event, 'grouped'] as const),
+]);
+
+function antigravityHandler(
+  handler: unknown,
+  bundleDir: string | undefined
+): Record<string, unknown> | null {
+  const value = record(handler);
+  if (!value || (value.type ?? 'command') !== 'command' || typeof value.command !== 'string') {
+    return null;
+  }
+  return {
+    ...(value.type !== undefined ? { type: value.type } : {}),
+    command: resolveHookDir(value.command, bundleDir),
+    ...(value.timeout !== undefined ? { timeout: value.timeout } : {}),
+  };
+}
+
+/**
+ * One named entry of an Antigravity `hooks.json`, rendered from a library
+ * hook's `dialects.antigravity` spec. Only the fields and events Antigravity
+ * runs survive, so `_asb*` metadata and unknown keys never reach the host.
+ * Bundle placeholders resolve to `bundleDir`, a path relative to the plugin
+ * directory Antigravity runs hook commands from. Null when nothing survives.
+ */
+export function renderAntigravityHook(
+  spec: AntigravityHookSpec,
+  bundleDir: string | undefined
+): Record<string, unknown> | null {
+  const rendered: Record<string, unknown> = {};
+  if (typeof spec.enabled === 'boolean') rendered.enabled = spec.enabled;
+  let events = 0;
+  for (const [event, entries] of Object.entries(spec)) {
+    const structure = ANTIGRAVITY_EVENTS.get(event);
+    if (!structure || !Array.isArray(entries)) continue;
+    const kept =
+      structure === 'flat'
+        ? entries
+            .map((handler) => antigravityHandler(handler, bundleDir))
+            .filter((handler) => handler !== null)
+        : entries.flatMap((entry) => {
+            const group = record(entry);
+            const handlers = (Array.isArray(group?.hooks) ? group.hooks : [])
+              .map((handler) => antigravityHandler(handler, bundleDir))
+              .filter((handler) => handler !== null);
+            if (!group || handlers.length === 0) return [];
+            return [
+              {
+                ...(typeof group.matcher === 'string' ? { matcher: group.matcher } : {}),
+                hooks: handlers,
+              },
+            ];
+          });
+    if (kept.length === 0) continue;
+    rendered[event] = kept;
+    events++;
+  }
+  return events > 0 ? rendered : null;
 }
 
 const CODEX_EVENTS: ReadonlySet<string> = new Set([

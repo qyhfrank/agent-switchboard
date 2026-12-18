@@ -5,7 +5,12 @@ import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { type ComponentType, type PluginExpansion, resolveHomes } from './config.js';
-import { inferServerType, type McpServerValue } from './dialects.js';
+import {
+  ANTIGRAVITY_FLAT_EVENTS,
+  ANTIGRAVITY_GROUPED_EVENTS,
+  inferServerType,
+  type McpServerValue,
+} from './dialects.js';
 import { type BundleFile, listBundleFiles, withCodexPolicy } from './shapes.js';
 import type { PluginDescriptor } from './sources.js';
 
@@ -42,8 +47,13 @@ export interface Component {
    * single-file definitions, which have nothing to distribute.
    */
   files?: BundleFile[];
-  /** Hooks: the app-native event map this entry contributes. */
+  /**
+   * Hooks: the Claude-style event map this entry contributes, empty for an
+   * entry that only defines a native Antigravity variant.
+   */
   hooks?: HookEventMap;
+  /** Hooks: the native Antigravity spec from `dialects.antigravity`. */
+  antigravity?: AntigravityHookSpec;
   /** MCP: the server definition, with its transport type inferred. */
   server?: McpServerValue;
 }
@@ -132,13 +142,61 @@ const hookGroupSchema = z
   })
   .passthrough();
 
-const hookFileSchema = z
-  .object({ hooks: z.record(z.string(), z.array(hookGroupSchema)) })
+/**
+ * Antigravity's native hook spec, authored beside the Claude-style map. Flat
+ * events list handlers; tool events wrap them in matcher groups. Events and
+ * handler types Antigravity does not run are dropped at render, not here.
+ */
+const antigravityHandlerSchema = z
+  .object({
+    type: z.string().optional(),
+    command: z.string().optional(),
+    timeout: z.number().int().positive().optional(),
+  })
+  .passthrough()
+  .superRefine((handler, context) => {
+    if ((handler.type ?? 'command') === 'command' && typeof handler.command !== 'string') {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'command hook requires command' });
+    }
+    if ('hooks' in handler) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'only PreToolUse and PostToolUse take matcher groups; list handlers directly',
+      });
+    }
+  });
+
+const antigravityGroupSchema = z
+  .object({ matcher: z.string().optional(), hooks: z.array(antigravityHandlerSchema).min(1) })
   .passthrough();
+
+const antigravityHookSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    ...Object.fromEntries(
+      ANTIGRAVITY_FLAT_EVENTS.map((event) => [event, z.array(antigravityHandlerSchema).optional()])
+    ),
+    ...Object.fromEntries(
+      ANTIGRAVITY_GROUPED_EVENTS.map((event) => [event, z.array(antigravityGroupSchema).optional()])
+    ),
+  })
+  .passthrough();
+
+const hookFileSchema = z
+  .object({
+    hooks: z.record(z.string(), z.array(hookGroupSchema)).optional(),
+    dialects: z.object({ antigravity: antigravityHookSchema.optional() }).strict().optional(),
+  })
+  .passthrough()
+  .refine((file) => file.hooks !== undefined || file.dialects?.antigravity !== undefined, {
+    message: 'hook file requires "hooks" or "dialects.antigravity"',
+  });
 
 export type HookHandler = z.infer<typeof hookHandlerSchema>;
 export type HookGroup = z.infer<typeof hookGroupSchema>;
 export type HookEventMap = Record<string, HookGroup[]>;
+/** Validated as authored; `renderAntigravityHook` keeps only what Antigravity runs. */
+export type AntigravityHookSpec = Record<string, unknown>;
 
 // frontmatter grammar: ---\n...\n---\n(optional newline)
 const FRONTMATTER_PATTERN = /^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n?/;
@@ -547,7 +605,8 @@ function scanHooksDirectory(directory: string, owner: Owner, inventory: LibraryI
         path: entryPath,
         content: '',
         metadata: { tags: [], requires: [] },
-        hooks: parsed.hooks,
+        hooks: parsed.hooks ?? {},
+        ...(parsed.dialects?.antigravity ? { antigravity: parsed.dialects.antigravity } : {}),
         // A plugin's flat hook references sibling scripts through the
         // plugin-root placeholder, so the whole hooks directory distributes
         // as its bundle.

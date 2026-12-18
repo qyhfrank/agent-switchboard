@@ -366,6 +366,21 @@ const customSkillsTarget = z
   .refine((skills) => skills.parent_dir !== undefined || skills.shared === true, {
     message: 'skills require parent_dir or shared = true',
   });
+const customHooksTarget = z
+  .object({
+    dialect: z.literal('antigravity'),
+    plugin_dir: targetPath,
+    project_plugin_dir: targetPath.optional(),
+  })
+  .strict();
+
+/** Spelling-level comparison: both values are config strings resolved the same way. */
+function sameConfigDir(a: string, b: string): boolean {
+  const normal = (value: string) =>
+    path.posix.normalize(value.replaceAll('\\', '/')).replace(/\/+$/, '');
+  return normal(a) === normal(b);
+}
+
 const targetSpec = z
   .object({
     detect: targetPath.optional(),
@@ -374,8 +389,29 @@ const targetSpec = z
     commands: customEntryTarget.optional(),
     agents: customEntryTarget.optional(),
     skills: customSkillsTarget.optional(),
+    hooks: customHooksTarget.optional(),
   })
-  .strict();
+  .strict()
+  // The MCP plugin activation treats any other file in its directory as
+  // unrelated, and the MCP host directory is not a plugin of its own.
+  .superRefine((spec, context) => {
+    const { hooks, mcp } = spec;
+    if (!hooks || !mcp) return;
+    const pairs: [string | undefined, string | undefined, string][] = [
+      [hooks.plugin_dir, mcp.config_path, 'plugin_dir'],
+      [hooks.project_plugin_dir, mcp.project_config_path, 'project_plugin_dir'],
+    ];
+    for (const [dir, host, key] of pairs) {
+      if (dir === undefined || host === undefined) continue;
+      if (sameConfigDir(dir, path.posix.dirname(host.replaceAll('\\', '/')))) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['hooks', key],
+          message: `hooks ${key} must differ from the MCP host directory; use a dedicated directory such as ".agents/plugins/asb-hooks"`,
+        });
+      }
+    }
+  });
 
 export type CustomTargetSpec = z.infer<typeof targetSpec>;
 
@@ -493,7 +529,7 @@ function knownKeysFor(pathParts: readonly (string | number)[]): readonly string[
       return ['page_size'];
     case 'targets':
       if (pathParts.length === 2) {
-        return ['detect', 'mcp', 'rules', 'commands', 'agents', 'skills'];
+        return ['detect', 'mcp', 'rules', 'commands', 'agents', 'skills', 'hooks'];
       }
       if (pathParts.length === 3) {
         switch (third) {
@@ -521,6 +557,8 @@ function knownKeysFor(pathParts: readonly (string | number)[]): readonly string[
             ];
           case 'skills':
             return ['parent_dir', 'project_parent_dir', 'shared', 'project_shared'];
+          case 'hooks':
+            return ['dialect', 'plugin_dir', 'project_plugin_dir'];
         }
       }
       if (pathParts.length === 4 && pathParts[3] === 'frontmatter') {

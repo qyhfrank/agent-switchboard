@@ -18,7 +18,12 @@ import {
   SELECTION_TYPES,
   selectedPluginIds,
 } from './config.js';
-import { preferHomeVar, sanitizeMcpName } from './dialects.js';
+import {
+  preferHomeVar,
+  renderAntigravityHook,
+  resolveHookDir,
+  sanitizeMcpName,
+} from './dialects.js';
 import { hookGroupOwner, stripLegacyMarkerLines } from './hooks.js';
 import type { Component, HookEventMap, LibraryInventory } from './library.js';
 import { type NativePlanInput, type NativeWork, planNative } from './native.js';
@@ -89,6 +94,13 @@ export interface CapturedHookApp {
   error?: string;
   /** Parent chain of the config path resolves outside the app root. */
   escapes?: boolean;
+  /**
+   * Antigravity rows: non-dot names in the plugin directory holding the
+   * config, empty when it is absent, null when it cannot be listed.
+   */
+  pluginEntries?: string[] | null;
+  /** Antigravity rows: non-dot names in the plugin's bundles directory, likewise. */
+  pluginBundles?: string[] | null;
 }
 
 export interface CapturedMcpHost {
@@ -179,6 +191,11 @@ export interface Action {
   /** Project-triggered work outside the project root (Codex trust). */
   projectAction?: boolean;
   mcpActivation?: { ids: string[]; host: string; hash: string };
+  /**
+   * After a successful remove, directories this left empty are deleted from
+   * the target's parent up to and including this one.
+   */
+  pruneDir?: string;
 }
 
 export interface ProjectPlanPolicy {
@@ -2014,16 +2031,6 @@ export function planAgents(input: PlanInput): Action[] {
 // Hooks: a JSON slice inside a config the app and the user also write
 // ---------------------------------------------------------------------------
 
-const HOOK_DIR_PLACEHOLDERS = [
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder
-  '${HOOK_DIR}',
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder
-  '${CLAUDE_PLUGIN_ROOT}/hooks',
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder
-  '${CLAUDE_PLUGIN_ROOT}\\hooks',
-  '$env:CLAUDE_PLUGIN_ROOT\\hooks',
-];
-
 /**
  * Render one library entry into the groups an app config carries: the bundle
  * placeholders resolve to the distributed directory, commands become
@@ -2054,13 +2061,9 @@ export function renderHookGroups(
         for (const field of ['command', 'commandWindows'] as const) {
           const original = commands[field];
           if (typeof original !== 'string') continue;
-          const resolved = bundleDir
-            ? HOOK_DIR_PLACEHOLDERS.reduce(
-                (command, placeholder) => command.replaceAll(placeholder, bundleDir),
-                original
-              )
-            : original;
-          rewritten[field] = preferHomeVar(stripLegacyMarkerLines(resolved));
+          rewritten[field] = preferHomeVar(
+            stripLegacyMarkerLines(resolveHookDir(original, bundleDir))
+          );
         }
         return rewritten;
       });
@@ -2096,6 +2099,454 @@ function invalidHooksShape(config: Record<string, unknown>): string | null {
     if (!Array.isArray(groups)) return `"hooks.${event}" must be an array`;
   }
   return null;
+}
+
+/**
+ * A selected hook's bundle directory: unchanged while it is the render,
+ * rewritten otherwise. A project tree asb cannot prove is its own is kept
+ * unless the project adopts it.
+ */
+function planHookBundle(
+  input: PlanInput,
+  app: string,
+  id: string,
+  files: readonly BundleFile[],
+  bundlePath: string,
+  root: string
+): Action {
+  const live = input.capture.bundles[bundlePath] ?? {
+    exists: false,
+    files: null,
+    fingerprint: null,
+  };
+  const desiredRels = new Set(files.map((file) => file.rel));
+  const byRel = live.files !== null ? new Map(live.files.map((file) => [file.rel, file])) : null;
+  const clean =
+    byRel !== null &&
+    live.files?.length === files.length &&
+    files.every((file) => {
+      const target = byRel.get(file.rel);
+      return (
+        target !== undefined &&
+        target.hash === hashContent(file.bytes) &&
+        targetModeMatchesSourceExecutableBits(file.mode, target.mode)
+      );
+    });
+  const projectCollision = input.project && live.exists && !clean;
+  if (projectCollision && input.project?.collision !== 'takeover' && !input.owns?.(bundlePath)) {
+    return {
+      app,
+      type: 'hooks',
+      id,
+      path: bundlePath,
+      op: 'none',
+      outcome: 'conflict',
+      detail: 'foreign',
+      reason:
+        'project hook bundle does not match the current render and asb cannot prove it is its own; preserved (collision = "takeover" adopts it)',
+    };
+  }
+  if (clean) return { app, type: 'hooks', id, path: bundlePath, op: 'none', outcome: 'unchanged' };
+  return {
+    app,
+    type: 'hooks',
+    id,
+    path: bundlePath,
+    op: 'write',
+    outcome: 'written',
+    detail: live.exists ? 'updated' : 'created',
+    bundle: {
+      files: [...files],
+      // A distributed bundle mirrors its library directory, so files the
+      // render does not name are cleared. That is what keeps the tree
+      // provably asb's for a later deselection.
+      stale: (live.files ?? []).map((file) => file.rel).filter((rel) => !desiredRels.has(rel)),
+    },
+    root,
+    expectedHash: live.fingerprint,
+  };
+}
+
+/**
+ * A deselected hook's bundle directory, on the same proof as a skill bundle:
+ * a tree that is byte-for-byte the render is asb's and comes out; anything
+ * else stays and is named. Null when nothing is there.
+ */
+function retireHookBundle(
+  input: PlanInput,
+  app: string,
+  component: Component,
+  bundlePath: string,
+  root: string
+): Action | null {
+  const id = component.id;
+  const files = component.files ?? [];
+  const live = input.capture.bundles[bundlePath];
+  if (!live?.exists) return null;
+  if (live.files === null || live.fingerprint === null) {
+    return {
+      app,
+      type: 'hooks',
+      id,
+      path: bundlePath,
+      op: 'none',
+      outcome: 'left-behind',
+      detail: 'unproven',
+      reason:
+        'distributed hook bundle now contains symlinks or special files asb cannot prove ownership of; delete it yourself',
+    };
+  }
+  const liveByRel = new Map(live.files.map((file) => [file.rel, file]));
+  const proven =
+    live.files.length === files.length &&
+    files.every((file) => {
+      const target = liveByRel.get(file.rel);
+      return (
+        target !== undefined &&
+        target.hash === hashContent(file.bytes) &&
+        targetModeMatchesSourceExecutableBits(file.mode, target.mode)
+      );
+    });
+  if (!proven) {
+    return {
+      app,
+      type: 'hooks',
+      id,
+      path: bundlePath,
+      op: 'none',
+      outcome: 'left-behind',
+      detail: 'unproven',
+      reason:
+        'hook bundle is not the current render; preserved unless a distribution record proves its contents',
+    };
+  }
+  return {
+    app,
+    type: 'hooks',
+    id,
+    path: bundlePath,
+    op: 'remove',
+    outcome: 'removed',
+    bundle: { files: [], stale: live.files.map((file) => file.rel) },
+    root,
+    expectedHash: live.fingerprint,
+  };
+}
+
+/** Names an Antigravity hooks plugin directory may hold besides dotfiles. */
+export const ANTIGRAVITY_PLUGIN_ENTRIES: readonly string[] = [
+  'plugin.json',
+  'hooks.json',
+  'bundles',
+];
+
+/** The manifest that makes Antigravity load the directory holding `hooksPath`. */
+export function antigravityManifest(hooksPath: string): { path: string; content: string } {
+  const dir = path.dirname(hooksPath);
+  return {
+    path: path.join(dir, 'plugin.json'),
+    content: `${JSON.stringify({ name: path.basename(dir) })}\n`,
+  };
+}
+
+/** A library hook's entry for an Antigravity plugin, or null without a usable variant. */
+export function antigravityHookValue(
+  component: Component,
+  row: HooksTargetRow,
+  homes: ResolvedConfig['homes']
+): Record<string, unknown> | null {
+  if (!component.antigravity) return null;
+  const pluginDir = path.dirname(row.path(homes));
+  // Antigravity runs hook commands from the plugin directory, so a bundle is
+  // named relative to it and the plugin works wherever it is installed.
+  const bundleDir = component.files
+    ? `./${path
+        .relative(pluginDir, path.join(row.bundleDir(homes), component.id))
+        .split(path.sep)
+        .join('/')}`
+    : undefined;
+  return renderAntigravityHook(component.antigravity, bundleDir);
+}
+
+/**
+ * Antigravity hooks: each selected hook is one named entry of the plugin's
+ * `hooks.json`, keyed by its component id, so a key is asb's while it holds
+ * the render or the distribution record names it; other keys are preserved.
+ * Only a hook's own `dialects.antigravity` variant is distributed: Antigravity
+ * fails open on non-zero exits and unknown output keys, so a Claude-style hook
+ * translated into it would silently stop guarding anything. The `plugin.json`
+ * that activates the directory is written beside the first distributed hook,
+ * and only into a directory holding nothing asb did not write. Retiring it is
+ * the ownership record's job, which also runs when the target is gone.
+ */
+function planAntigravityHooks(
+  input: PlanInput,
+  app: string,
+  row: HooksTargetRow,
+  captured: CapturedHookApp,
+  doc: Record<string, unknown>,
+  selected: readonly string[],
+  byId: ReadonlyMap<string, Component>
+): Action[] {
+  const { config, capture } = input;
+  const hooksPath = row.path(config.homes);
+  const root = row.root(config.homes);
+  const pluginDir = path.dirname(hooksPath);
+  const manifest = antigravityManifest(hooksPath);
+  const base = { app, type: 'hooks', path: hooksPath };
+  const bundlePathOf = (id: string) => path.join(row.bundleDir(config.homes), id);
+  const renderOf = (component: Component) => antigravityHookValue(component, row, config.homes);
+  const current = (id: string): unknown => (Object.hasOwn(doc, id) ? doc[id] : undefined);
+
+  const rows: Action[] = [];
+  const writes: Action[] = [];
+  const edits: KeysEdit[] = [];
+  const wrote: string[] = [];
+  const retired: string[] = [];
+  const owned: string[] = [];
+  // Selected hooks whose entry stays the repository's: neither their key nor
+  // their bundle is touched this run.
+  const preserved = new Set<string>();
+  const landing: string[] = [];
+  const unresolved = new Set(selected.filter((id) => byId.get(id)?.hooks === undefined));
+  for (const id of selected) {
+    const component = byId.get(id);
+    if (!component || unresolved.has(id)) continue;
+    const value = renderOf(component);
+    if (value === null) {
+      rows.push({
+        ...base,
+        id,
+        op: 'none',
+        outcome: 'skipped',
+        detail: 'unsupported',
+        reason: component.antigravity
+          ? `${app} supports none of this hook's Antigravity events or handlers`
+          : `${id} defines no dialects.antigravity variant; Claude-style hooks are not translated for ${app}`,
+      });
+      continue;
+    }
+    const existing = current(id);
+    const unchanged = existing !== undefined && sliceHash(existing) === sliceHash(value);
+    if (
+      !unchanged &&
+      existing !== undefined &&
+      input.project &&
+      input.project.collision !== 'takeover' &&
+      !input.owns?.(hooksPath, [id])
+    ) {
+      preserved.add(id);
+      rows.push({
+        ...base,
+        id,
+        op: 'none',
+        outcome: 'conflict',
+        detail: 'foreign',
+        reason: `${id} in ${hooksPath} is not the current render; preserved`,
+      });
+      continue;
+    }
+    // From here the entry holds asb's render once the run lands.
+    landing.push(id);
+    if (component.files) {
+      owned.push(id);
+      writes.push(planHookBundle(input, app, id, component.files, bundlePathOf(id), root));
+    }
+    if (unchanged) {
+      rows.push({ ...base, id, op: 'none', outcome: 'unchanged' });
+      continue;
+    }
+    edits.push({ keyPath: [id], value });
+    wrote.push(id);
+  }
+  const distributed = landing.length;
+
+  // A deselected key holding the render is provably asb's; one the record
+  // names but someone edited is the ownership pass's to retire.
+  const removals: Action[] = [];
+  for (const component of byId.values()) {
+    const id = component.id;
+    if (unresolved.has(id)) continue;
+    if (!selected.includes(id)) {
+      const value = renderOf(component);
+      const existing = current(id);
+      if (value !== null && existing !== undefined && sliceHash(existing) === sliceHash(value)) {
+        edits.push({ keyPath: [id], remove: true });
+        retired.push(id);
+      }
+    }
+    if (owned.includes(id) || preserved.has(id) || !component.files) continue;
+    const removal = retireHookBundle(input, app, component, bundlePathOf(id), root);
+    if (removal) removals.push({ ...removal, pruneDir: pluginDir });
+  }
+
+  const gate = owned.length > 0 ? { requires: [...owned] } : {};
+  let manifestAction: Action | null = null;
+  if (distributed > 0) {
+    const target = capture.targets[manifest.path];
+    const manifestBase = { app, type: 'hooks', id: null, path: manifest.path };
+    if (target?.escapes) {
+      manifestAction = {
+        ...manifestBase,
+        op: 'none',
+        outcome: 'blocked',
+        detail: 'path-escape',
+        reason: `parent directory of ${manifest.path} resolves outside the app root; not touching it`,
+      };
+    } else if (target?.exists) {
+      const owns = input.owns?.(manifest.path) === true;
+      if (target.content === manifest.content) {
+        // Recorded only while asb wrote it; an identical one the user wrote stays theirs.
+        manifestAction = {
+          ...manifestBase,
+          op: 'none',
+          outcome: 'unchanged',
+          ...(owns ? { content: manifest.content, root } : {}),
+        };
+      } else if (owns) {
+        manifestAction = {
+          ...manifestBase,
+          op: 'none',
+          outcome: 'conflict',
+          detail: 'foreign',
+          reason: 'Preserved a modified plugin manifest',
+        };
+      }
+    } else {
+      const entries = captured.pluginEntries;
+      const bundles = captured.pluginBundles;
+      // The manifest would load everything else in the directory too, so each
+      // entry and bundle already there must be one this run proves is asb's.
+      const removed = (target: string) =>
+        removals.some((removal) => removal.path === target && removal.op === 'remove');
+      const unrelated =
+        entries && bundles
+          ? [
+              ...entries.filter((name) => !ANTIGRAVITY_PLUGIN_ENTRIES.includes(name)),
+              ...Object.keys(doc)
+                .filter(
+                  (key) =>
+                    !landing.includes(key) &&
+                    !retired.includes(key) &&
+                    input.owns?.(hooksPath, [key]) !== true
+                )
+                .map((key) => `hooks.json entry "${key}"`),
+              ...bundles
+                .filter(
+                  (name) =>
+                    !owned.includes(name) &&
+                    !removed(bundlePathOf(name)) &&
+                    input.owns?.(bundlePathOf(name)) !== true
+                )
+                .map((name) => `bundles/${name}`),
+            ]
+          : undefined;
+      if (unrelated === undefined) {
+        return [
+          ...rows,
+          {
+            ...manifestBase,
+            op: 'none',
+            outcome: 'failed',
+            detail: 'read-error',
+            reason: `cannot list ${pluginDir} or its bundles; hooks not distributed`,
+          },
+        ];
+      }
+      if (unrelated.length > 0) {
+        return [
+          ...rows.filter((action) => action.outcome === 'skipped' || action.outcome === 'conflict'),
+          {
+            ...manifestBase,
+            op: 'none',
+            outcome: 'conflict',
+            detail: 'foreign',
+            reason: `Refusing to activate ${pluginDir} as a plugin: it holds ${unrelated.join(', ')}, which asb did not write; point the hooks plugin_dir at a dedicated directory`,
+          },
+        ];
+      }
+      manifestAction = {
+        ...manifestBase,
+        op: 'write',
+        outcome: 'written',
+        detail: 'created',
+        content: manifest.content,
+        root,
+        expectedHash: null,
+        expectedLinkTarget: null,
+        requiresPaths: [hooksPath],
+        ...gate,
+      };
+    }
+  }
+
+  let configAction: Action | null = null;
+  if (edits.length > 0) {
+    const baseContent = captured.content ?? '';
+    let content: string;
+    try {
+      content = applyKeysEdits(baseContent, 'json', edits);
+    } catch (error) {
+      return [
+        ...rows,
+        {
+          ...base,
+          id: null,
+          op: 'none',
+          outcome: 'failed',
+          detail: 'parse-error',
+          reason: error instanceof Error ? error.message : String(error),
+        },
+      ];
+    }
+    const emptied =
+      distributed === 0 && Object.keys(parseStructured(content, 'json').root ?? {}).length === 0;
+    const expectedHash = captured.content !== null ? hashContent(captured.content) : null;
+    const reason = [
+      wrote.length > 0 ? `wrote ${wrote.join(', ')}` : '',
+      retired.length > 0 ? `retired ${retired.join(', ')}` : '',
+    ]
+      .filter((part) => part.length > 0)
+      .join('; ');
+    if (emptied && captured.exists) {
+      configAction = {
+        ...base,
+        id: null,
+        op: 'remove',
+        outcome: 'removed',
+        detail: 'cleared',
+        reason,
+        // A symlinked config keeps its link and receives the empty document.
+        content: '{}\n',
+        root,
+        expectedHash,
+        pruneDir: pluginDir,
+      };
+    } else if (content !== captured.content) {
+      configAction = {
+        ...base,
+        id: null,
+        op: 'write',
+        outcome: 'written',
+        detail: captured.exists ? 'merged' : 'created',
+        reason,
+        content,
+        root,
+        expectedHash,
+        keyEdits: { format: 'json', edits, baseContent },
+      };
+    }
+  }
+
+  // Bundles land first, then the removals they authorize, then the config
+  // naming them, and the manifest that activates it last.
+  return [
+    ...writes,
+    ...removals.map((removal) => ({ ...removal, ...gate })),
+    ...(configAction ? [{ ...configAction, ...gate }] : []),
+    ...(manifestAction ? [manifestAction] : []),
+    ...rows,
+  ];
 }
 
 /**
@@ -2177,6 +2628,12 @@ export function planHooks(input: PlanInput): Action[] {
         detail: 'parse-error',
         reason: `cannot read ${path.basename(configPath)}, hooks not merged: ${captured.error ?? 'config root must be a JSON object'}`,
       });
+      continue;
+    }
+    if (row.dialect === 'antigravity') {
+      actions.push(
+        ...planAntigravityHooks(input, app, row, captured, captured.config, selected, byId)
+      );
       continue;
     }
     const invalid = invalidHooksShape(captured.config);
@@ -2292,65 +2749,7 @@ export function planHooks(input: PlanInput): Action[] {
       if (!bundlePath) continue;
 
       owned.push(id);
-      const files = component.files ?? [];
-      const live = capture.bundles[bundlePath] ?? { exists: false, files: null, fingerprint: null };
-      const desiredRels = new Set(files.map((file) => file.rel));
-      const byRel =
-        live.files !== null ? new Map(live.files.map((file) => [file.rel, file])) : null;
-      const clean =
-        byRel !== null &&
-        live.files?.length === files.length &&
-        files.every((file) => {
-          const target = byRel.get(file.rel);
-          return (
-            target !== undefined &&
-            target.hash === hashContent(file.bytes) &&
-            targetModeMatchesSourceExecutableBits(file.mode, target.mode)
-          );
-        });
-      const projectCollision = input.project && live.exists && !clean;
-      if (
-        projectCollision &&
-        input.project?.collision !== 'takeover' &&
-        !input.owns?.(bundlePath)
-      ) {
-        writes.push({
-          app,
-          type: 'hooks',
-          id,
-          path: bundlePath,
-          op: 'none',
-          outcome: 'conflict',
-          detail: 'foreign',
-          reason:
-            'project hook bundle does not match the current render and asb cannot prove it is its own; preserved (collision = "takeover" adopts it)',
-        });
-        continue;
-      }
-      writes.push(
-        clean
-          ? { app, type: 'hooks', id, path: bundlePath, op: 'none', outcome: 'unchanged' }
-          : {
-              app,
-              type: 'hooks',
-              id,
-              path: bundlePath,
-              op: 'write',
-              outcome: 'written',
-              detail: live.exists ? 'updated' : 'created',
-              bundle: {
-                files,
-                // A distributed bundle mirrors its library directory, so files
-                // the render does not name are cleared. That is what keeps the
-                // tree provably asb's for a later deselection.
-                stale: (live.files ?? [])
-                  .map((file) => file.rel)
-                  .filter((rel) => !desiredRels.has(rel)),
-              },
-              root,
-              expectedHash: live.fingerprint,
-            }
-      );
+      writes.push(planHookBundle(input, app, id, component.files ?? [], bundlePath, root));
     }
 
     // Deselected bundle directories, on the same proof as a skill bundle: a
@@ -2362,59 +2761,14 @@ export function planHooks(input: PlanInput): Action[] {
       const id = component.id;
       if (deferCodexReconciliation) continue;
       if (owned.includes(id) || !component.files || unresolved.includes(id)) continue;
-      const bundlePath = path.join(row.bundleDir(config.homes), id);
-      const live = capture.bundles[bundlePath];
-      if (!live?.exists) continue;
-      if (live.files === null || live.fingerprint === null) {
-        removals.push({
-          app,
-          type: 'hooks',
-          id,
-          path: bundlePath,
-          op: 'none',
-          outcome: 'left-behind',
-          detail: 'unproven',
-          reason:
-            'distributed hook bundle now contains symlinks or special files asb cannot prove ownership of; delete it yourself',
-        });
-        continue;
-      }
-      const liveByRel = new Map(live.files.map((file) => [file.rel, file]));
-      const proven =
-        live.files.length === component.files.length &&
-        component.files.every((file) => {
-          const target = liveByRel.get(file.rel);
-          return (
-            target !== undefined &&
-            target.hash === hashContent(file.bytes) &&
-            targetModeMatchesSourceExecutableBits(file.mode, target.mode)
-          );
-        });
-      if (!proven) {
-        removals.push({
-          app,
-          type: 'hooks',
-          id,
-          path: bundlePath,
-          op: 'none',
-          outcome: 'left-behind',
-          detail: 'unproven',
-          reason:
-            'hook bundle is not the current render; preserved unless a distribution record proves its contents',
-        });
-        continue;
-      }
-      removals.push({
+      const removal = retireHookBundle(
+        input,
         app,
-        type: 'hooks',
-        id,
-        path: bundlePath,
-        op: 'remove',
-        outcome: 'removed',
-        bundle: { files: [], stale: live.files.map((file) => file.rel) },
-        root,
-        expectedHash: live.fingerprint,
-      });
+        component,
+        path.join(row.bundleDir(config.homes), id),
+        root
+      );
+      if (removal) removals.push(removal);
     }
 
     // The merge rewrites each recognized group where it already sits. Codex
@@ -4200,7 +4554,7 @@ export function explainSkills(input: PlanInput, target: string): ExplainSlice[] 
  * is the app config it merged into.
  */
 export function explainHooks(input: PlanInput, target: string): ExplainSlice[] {
-  const { inventory, capture } = input;
+  const { config, inventory, capture, table } = input;
   const byId = new Map(
     inventory.components
       .filter((component) => component.type === 'hooks')
@@ -4249,6 +4603,31 @@ export function explainHooks(input: PlanInput, target: string): ExplainSlice[] {
       components: component ? [{ id: component.id, path: component.path }] : [],
       sources: component ? componentSources([component]) : [],
     };
+    // An Antigravity plugin speaks in named entries and its manifest, each
+    // with a render of its own to compare against.
+    const row = table.find((candidate) => candidate.id === action.app)?.hooks;
+    if (row?.dialect === 'antigravity') {
+      const hooksPath = row.path(config.homes);
+      const manifest = antigravityManifest(hooksPath);
+      if (action.path === hooksPath && action.id !== null && captured?.config) {
+        const value = component ? antigravityHookValue(component, row, config.homes) : null;
+        const current = Object.hasOwn(captured.config, action.id)
+          ? captured.config[action.id]
+          : undefined;
+        slice.currentHash = current === undefined ? null : sliceHash(current);
+        slice.desiredHash = value === null ? null : sliceHash(value);
+        slice.desired =
+          value === null ? null : `${JSON.stringify({ [action.id]: value }, null, 2)}\n`;
+        slice.provenance =
+          slice.currentHash !== null && slice.currentHash === slice.desiredHash ? 'identity' : null;
+      } else if (action.path === manifest.path) {
+        const current = capture.targets[manifest.path]?.content;
+        slice.currentHash = current == null ? null : hashContent(current);
+        slice.desiredHash = hashContent(manifest.content);
+        slice.desired = manifest.content;
+        slice.provenance = input.owns?.(manifest.path) ? 'identity' : null;
+      }
+    }
     if (action.detail !== undefined) slice.detail = action.detail;
     if (action.reason !== undefined) slice.reason = action.reason;
     slices.push(slice);

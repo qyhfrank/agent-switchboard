@@ -5,7 +5,16 @@ import { AGENTS_SKILLS_UNION } from './apps.js';
 import { type ComponentType, ConfigError } from './config.js';
 import { sanitizeMcpName } from './dialects.js';
 import type { Component } from './library.js';
-import { type Action, type PlanInput, renderHookGroups, skillDestinations } from './plan.js';
+import {
+  type Action,
+  ANTIGRAVITY_PLUGIN_ENTRIES,
+  antigravityHookValue,
+  antigravityManifest,
+  type PlanInput,
+  pathInside,
+  renderHookGroups,
+  skillDestinations,
+} from './plan.js';
 import {
   applyKeysEdits,
   bundleFingerprint,
@@ -183,7 +192,52 @@ export function desiredSlices(input: PlanInput, actions: readonly Action[]): Own
         }
       }
     }
-    if (row.hooks) {
+    if (row.hooks?.dialect === 'antigravity') {
+      const target = row.hooks;
+      const hooksPath = target.path(config.homes);
+      const root = target.root(config.homes);
+      const carried: Component[] = [];
+      for (const component of components(app, 'hooks')) {
+        const value = antigravityHookValue(component, target, config.homes);
+        if (value === null) continue;
+        carried.push(component);
+        add({
+          app,
+          type: 'hooks',
+          id: component.id,
+          path: hooksPath,
+          root,
+          refs: [reference(component)],
+          shape: 'key',
+          hash: sliceHash(value),
+          format: 'json',
+          keyPath: [component.id],
+        });
+        addBundle(app, component, target.bundleDir(config.homes), root);
+      }
+      // The manifest is recorded only from an action that wrote it or found
+      // asb's own copy, never from one the user put there.
+      const manifest = antigravityManifest(hooksPath);
+      const action = actions.find(
+        (candidate) =>
+          candidate.app === app &&
+          candidate.type === 'hooks' &&
+          candidate.path === manifest.path &&
+          candidate.content === manifest.content
+      );
+      if (action && carried.length > 0) {
+        add({
+          app,
+          type: 'hooks',
+          id: null,
+          path: manifest.path,
+          root,
+          refs: carried.map(reference),
+          shape: 'file',
+          hash: hashContent(manifest.content),
+        });
+      }
+    } else if (row.hooks) {
       const target = row.hooks;
       for (const component of components(app, 'hooks')) {
         if (!component.hooks) continue;
@@ -504,6 +558,11 @@ export function reconcileOwnership(
     if (!retired.has(slot(slice)) || removable(slice)) retired.set(slot(slice), slice);
   }
   const protectedSlices = state.slices.filter((slice) => unavailable(slice, input, catalog));
+  const manifests: {
+    slice: OwnedSlice;
+    base: Pick<Action, 'app' | 'type' | 'id' | 'path' | 'members' | 'source'>;
+    content: string;
+  }[] = [];
   const result = actions.map(
     (action): Action =>
       action.op !== 'none' &&
@@ -567,7 +626,16 @@ export function reconcileOwnership(
       (slice.shape === 'bundle' || slice.shape === 'file' || slice.shape === 'region')
     )
       continue;
-    if (result.some((action) => action.path === slice.path && action.outcome === 'skipped'))
+    // A skipped action holds its path, except one naming a component the app
+    // cannot take: that row reports a selection and plans nothing at the path.
+    if (
+      result.some(
+        (action) =>
+          action.path === slice.path &&
+          action.outcome === 'skipped' &&
+          action.detail !== 'unsupported'
+      )
+    )
       continue;
     if (
       existing?.keyEdits?.edits.some(
@@ -660,6 +728,12 @@ export function reconcileOwnership(
         continue;
       if (existing?.op === 'remove') {
         state.retiring.add(slot(slice));
+        continue;
+      }
+      // An Antigravity hooks manifest goes last, once the run shows what
+      // else its directory will still hold.
+      if (slice.type === 'hooks' && slice.shape === 'file') {
+        manifests.push({ slice, base, content: content ?? '' });
         continue;
       }
       if (slice.shape === 'bundle') {
@@ -795,16 +869,95 @@ export function reconcileOwnership(
       });
     }
   }
+  // An Antigravity plugin's hooks.json is the only hooks host keyed by entry.
+  // It and its directories exist only to carry asb's hooks, so they go with
+  // the last entry, even after the target row is gone and whoever wrote the
+  // plugin's manifest.
+  const pluginHooksFiles = new Set(
+    [...state.slices, ...desired]
+      .filter((slice) => slice.type === 'hooks' && slice.shape === 'key')
+      .map((slice) => slice.path)
+  );
   for (const action of result) {
     if (action.type !== 'hooks' || action.op !== 'write' || action.content === undefined) continue;
     const target = input.table.find((row) => row.id === action.app)?.hooks;
-    if (!target?.deleteWhenEmpty || action.path !== target.path(input.config.homes)) continue;
+    if (
+      !(target?.deleteWhenEmpty && action.path === target.path(input.config.homes)) &&
+      !(action.path && pluginHooksFiles.has(action.path))
+    )
+      continue;
     const parsed = parseStructured(action.content, 'json');
     if (parsed.root && Object.keys(parsed.root).length === 0) {
       action.op = 'remove';
       action.outcome = 'removed';
       action.keyEdits = undefined;
     }
+  }
+  for (const { slice, base, content } of manifests) {
+    const dir = path.dirname(slice.path);
+    const removed = (target: string): boolean =>
+      result.some((action) => action.path === target && action.op === 'remove');
+    let held: string[];
+    try {
+      held = fs
+        .readdirSync(dir)
+        .filter((name) => !name.startsWith('.') && name !== 'plugin.json')
+        .filter((name) => {
+          if (!ANTIGRAVITY_PLUGIN_ENTRIES.includes(name)) return true;
+          const entry = path.join(dir, name);
+          if (name === 'hooks.json') return !removed(entry);
+          return fs
+            .readdirSync(entry)
+            .some((child) => !child.startsWith('.') && !removed(path.join(entry, child)));
+        });
+    } catch {
+      result.push({
+        ...base,
+        op: 'none',
+        outcome: 'failed',
+        detail: 'ownership-read',
+        reason: 'cannot inspect or edit recorded distribution; preserved for retry',
+      });
+      continue;
+    }
+    if (!matches(slice, content)) {
+      result.push({
+        ...base,
+        op: 'none',
+        outcome: 'left-behind',
+        detail: 'modified',
+        reason: 'Plugin manifest differs from the generated file and was preserved',
+      });
+      continue;
+    }
+    if (held.length > 0) {
+      result.push({
+        ...base,
+        op: 'none',
+        outcome: 'skipped',
+        detail: 'in-use',
+        reason: `kept while ${dir} still holds ${held.join(', ')}`,
+      });
+      continue;
+    }
+    state.retiring.add(slot(slice));
+    result.push({
+      ...base,
+      op: 'remove',
+      outcome: 'removed',
+      detail: 'retired-distribution',
+      root: slice.root,
+      expectedHash: hashContent(content),
+      pruneDir: dir,
+    });
+  }
+  // Retiring an Antigravity hooks plugin takes its emptied directories with it.
+  const pluginDirs = [...pluginHooksFiles].map((hooksPath) => path.dirname(hooksPath));
+  for (const action of result) {
+    if (action.type !== 'hooks' || action.op !== 'remove' || !action.path || action.pruneDir)
+      continue;
+    const dir = pluginDirs.find((candidate) => pathInside(candidate, action.path as string));
+    if (dir) action.pruneDir = dir;
   }
   return result.filter(
     (action) =>

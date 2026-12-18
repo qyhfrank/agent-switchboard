@@ -447,6 +447,9 @@ and [Antigravity skill documentation](https://antigravity.google/docs/skills).
 Grok must trust a project before its project skills become available. ASB
 distributes files; it does not change application trust settings.
 
+A custom `[targets.<id>.hooks]` cell takes `dialect = "antigravity"` and a
+plugin directory; see [Antigravity hooks](#antigravity-hooks).
+
 ## Sources and plugins
 
 `asb add` accepts a local directory or Git URL. `--as` sets its namespace,
@@ -670,6 +673,85 @@ its render is taken as ASB's rather than duplicated beside itself. An unowned
 group that shares an event and a concrete non-empty matcher with a library
 hook is reported as left-behind and left for you to remove; groups with no
 matcher or an empty matcher stay silent so foreign installers are not flagged.
+
+Cursor has no hooks target. Cursor's agent already loads the hooks in Claude
+Code's `~/.claude/settings.json` and project `.claude/settings.local.json`, and
+it drops a duplicate only when the command string matches exactly, so a second
+copy written for Cursor would run each hook twice.
+
+### Antigravity hooks
+
+Antigravity CLI loads hooks from plugins, so its hooks target is a dedicated
+plugin directory that ASB manages:
+
+```toml
+[targets.agy]
+detect = "~/.gemini/antigravity-cli"
+
+[targets.agy.hooks]
+dialect = "antigravity"
+plugin_dir = "~/.gemini/config/plugins/asb-hooks"
+project_plugin_dir = ".agents/plugins/asb-hooks"
+```
+
+`dialect` and `plugin_dir` are required, and `project_plugin_dir` is the
+project destination. Keep the directory separate from an Antigravity MCP plugin
+such as `.agents/plugins/asb`: a hooks directory equal to the directory holding
+the same target's MCP `config_path` or `project_config_path` is a configuration
+error.
+
+Antigravity's hook events and handlers differ from Claude Code's, so ASB does
+not translate Claude-style hooks for it. A hook reaches Antigravity only through
+a native variant under `dialects.antigravity`, next to or instead of the
+Claude-style `hooks` key. A hook with only `hooks` is reported as skipped
+(`unsupported`) for Antigravity, and a hook with only the variant is skipped
+for the other applications. For example, a bundle's `hooks/guard/hook.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "${HOOK_DIR}/check.sh" }] }]
+  },
+  "dialects": {
+    "antigravity": {
+      "enabled": true,
+      "PreToolUse": [{ "matcher": "run_command", "hooks": [{ "type": "command", "command": "${HOOK_DIR}/check.sh", "timeout": 5 }] }],
+      "PreInvocation": [{ "command": "echo starting" }]
+    }
+  }
+}
+```
+
+`SessionStart`, `PreInvocation`, `PostInvocation` and `Stop` list handlers
+directly. `PreToolUse` and `PostToolUse` take matcher groups, each with an
+optional `matcher` and a non-empty `hooks` list. A handler needs a `command`; a
+`type` other than `command` is dropped, and `timeout` must be a positive
+integer. ASB keeps only `enabled`, these events, and the `type`, `command`,
+`timeout` and `matcher` fields, so unknown events, other fields and `_asb*`
+keys never reach Antigravity. A variant left with no event is skipped. A file
+or `hook.json` that has neither `hooks` nor `dialects.antigravity`, or puts a
+matcher group under a flat event, fails to load.
+
+Each selected hook becomes a top-level entry named by its id in the plugin's
+`hooks.json`. A bundle hook's files are copied to `bundles/<id>/` with their
+executable bits, and `${HOOK_DIR}` or `${CLAUDE_PLUGIN_ROOT}/hooks` becomes
+`./bundles/<id>`, relative to the plugin. When at least one entry of ASB's
+lands and the directory has no manifest yet, ASB writes `plugin.json` as
+`{"name":"<directory name>"}`. It refuses to activate a directory that already
+holds anything it did not write, including `hooks.json` entries or bundles it
+cannot prove are its own, and reports a conflict instead.
+
+Entries follow the MCP ownership rules: ASB updates and removes its own
+entries and preserves entries you add. A project entry that differs from the
+render and that ASB cannot prove is its own is preserved unless
+`collision = "takeover"`. When the last hook leaves the selection, or the target
+or application is disabled, ASB removes its entries, its bundles, an emptied
+`hooks.json`, its `plugin.json` and then the empty directory. It keeps
+`plugin.json` while the directory still holds your entries or files, and it
+preserves a manifest you edited or wrote yourself; beside such a manifest it
+still removes its own entries, bundles and emptied `hooks.json`. `asb status`,
+`asb sync --dry-run`, `asb sync --type hooks`, `-P` and `asb explain <id>`
+cover the target like any other hooks destination.
 
 ## Development
 
