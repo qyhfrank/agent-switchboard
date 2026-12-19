@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.28
+
 - Antigravity CLI (`agy`) is a builtin application. Global rules go to `~/.gemini/config/AGENTS.md`, skills to `~/.gemini/config/skills` and the project `.agents/skills`, hooks to the `asb-hooks` plugins, and MCP servers to `~/.gemini/config/mcp_config.json` and the project plugin `.agents/plugins/asb/mcp_config.json`. Servers carry only Antigravity's own fields, so `type` and `description` no longer reach it, and a legacy SSE server is reported as skipped. An existing `[targets.agy]` definition keeps its paths. When its MCP table names Antigravity's own files, it gets the same server names, fields and plugin activation, with its own `defaults` and `env_transform` applied on top, and once its paths match the builtin's, removing it needs no write.
 - Applications that accept only `[a-zA-Z0-9_-]` in server names store a plugin server under a shorter key: a marketplace equal to the plugin is dropped, and then a plugin that the server name already starts with. `poki:poki-mcp` becomes `poki-mcp` instead of `poki-poki-mcp`, and `cloudflare@cloudflare:cloudflare` becomes `cloudflare`, which leaves Antigravity room for tool names. The next sync replaces each recorded old key in one pass, and `asb explain` also finds a server by its stored key.
 - Activating an Antigravity MCP plugin with `asb sync -P` compares its servers by their stored keys and reads `mcp_config.json` as the run leaves it, so a key that the same run retires no longer blocks the manifest until a later sync. Neither the manifest nor a `--approve-mcp` approval is written while another application sharing the host has replaced one of the servers it names.
