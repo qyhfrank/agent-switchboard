@@ -365,6 +365,28 @@ test('server names are sanitized only for the apps that require it', async () =>
   });
 });
 
+test('a plugin server keeps one copy of a name its plugin already spells', async () => {
+  await withScratchHomes(async (homes) => {
+    installApps(homes, ...MCP_APPS);
+    seedMcpLibrary(homes, { 'poki:poki-mcp': ALPHA, 'shop@market:shop': { command: 'shop' } });
+    selection(homes, MCP_APPS, ['poki:poki-mcp', 'shop@market:shop']);
+
+    await runSync({});
+
+    for (const app of ['cursor', 'codex', 'pi', 'trae', 'trae-cn'] as McpAppId[]) {
+      assert.deepEqual(
+        Object.keys(readMcpHost(homes, app) ?? {}).sort(),
+        ['poki-mcp', 'shop-market-shop'],
+        app
+      );
+    }
+    assert.deepEqual(Object.keys(readMcpHost(homes, 'claude-code') ?? {}).sort(), [
+      'poki:poki-mcp',
+      'shop@market:shop',
+    ]);
+  });
+});
+
 test('an sse server is skipped for codex by name and written everywhere else', async () => {
   await withScratchHomes(async (homes) => {
     installApps(homes, 'codex', 'claude-desktop');

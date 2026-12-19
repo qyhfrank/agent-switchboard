@@ -286,6 +286,7 @@ test('each skills-carrying app declares its parent directory inside its containm
         process.platform === 'win32'
           ? path.join(home, 'AppData', 'Roaming', 'devin', 'skills')
           : path.join(home, '.config', 'devin', 'skills'),
+      agy: path.join(home, '.gemini', 'config', 'skills'),
     } as const;
 
     for (const [id, dir] of Object.entries(expected)) {

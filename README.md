@@ -245,9 +245,10 @@ Configuration is strict. Unknown keys, invalid target shapes and type errors fai
 | Pi (`pi`) | yes | yes |  | yes |  | yes |
 | DeepSeek Harness (`dsh`) | yes |  |  | yes |  |  |
 | Devin (`devin`) | yes |  | yes | yes | yes | yes |
+| Antigravity CLI (`agy`) | yes |  |  | yes | yes | yes |
 
-The table shows user-scope support. Claude Desktop, Codex agents, and TRAE CLI
-commands, agents and MCP have no project destination. `asb status --all`
+The table shows user-scope support. Claude Desktop, Codex agents, TRAE CLI
+commands, agents and MCP, and Antigravity rules have no project destination. `asb status --all`
 reports unsupported cells as `app-lacks-type`.
 
 WorkBuddy reads user skills from `~/.workbuddy/skills` and MCP servers from
@@ -258,13 +259,6 @@ connector list does not refresh. This target has no supported ASB destinations
 for rules, commands, agents, hooks, or project configuration. WorkBuddy's
 personalization setting accepts a short custom prompt (up to 1,500 UTF-16 code
 units); it is not a destination for distributing full rule files.
-
-An existing `[targets.workbuddy]` definition takes precedence over the built-in
-target, including its paths and supported types. Keep it to retain custom
-destinations. To use the built-in defaults, remove only the `[targets.workbuddy]`
-tables, keep your `[applications.workbuddy]` selections, and inspect
-`asb sync --dry-run --app workbuddy` before syncing. Removing a target with
-different paths can retire its previously managed output.
 
 Pi uses `~/.pi/agent/AGENTS.md` for global rules and
 `~/.pi/agent/prompts/<id>.md` for commands. Project commands go to `.pi/prompts/`.
@@ -333,6 +327,34 @@ which would load each distributed item twice. While Devin is active, ASB sets
 `read_config_from.claude = false` in `~/.config/devin/config.json` and never
 removes it. A value you set yourself is preserved and reported as a conflict.
 
+Antigravity CLI (`agy`) keeps its user configuration in `~/.gemini/config`:
+global rules go to `AGENTS.md`, skills to `skills/`, MCP servers to
+`mcp_config.json`, and hooks to the `plugins/asb-hooks` plugin. In a project,
+skills go to the shared `.agents/skills`, MCP servers to the plugin
+`.agents/plugins/asb` (see [Project MCP activation](#project-mcp-activation)),
+and hooks to the plugin `.agents/plugins/asb-hooks` (see
+[Antigravity hooks](#antigravity-hooks)). Antigravity reads only its own server
+fields, so ASB writes `command`, `args`, `env`, `cwd`, `url` or `serverUrl`,
+`headers`, `disabled` and `variables`, and drops `type`, `description` and
+anything else. Antigravity cannot reach a legacy SSE server, which is reported
+as skipped (`unsupported`). The paths follow the
+[Antigravity skill documentation](https://antigravity.google/docs/skills).
+
+An existing `[targets.workbuddy]` or `[targets.agy]` definition takes precedence
+over the built-in target, including its paths and supported types. Keep it to
+retain custom destinations. To use the built-in defaults, remove only the
+`[targets.<id>]` tables, keep your `[applications.<id>]` selections, and inspect
+`asb sync --dry-run --app <id>` before syncing. Removing a target with
+different paths can retire its previously managed output. A `[targets.agy.mcp]`
+table that writes to `~/.gemini/config/mcp_config.json`, or to a project plugin
+at `.agents/plugins/asb/mcp_config.json` or
+`.agents/plugins/asb-mcp/mcp_config.json`, gets the built-in server names and
+fields, and a project plugin path also gets plugin activation, so a
+configuration that still carries it writes what Antigravity loads. Its own
+`defaults` and `env_transform` still apply on top. A
+`[targets.agy]` definition with the built-in paths needs no write after you
+remove it.
+
 ### Shared destinations
 
 Codex, OpenCode, Cursor, TRAE CLI, Pi, dsh and Devin read skills from
@@ -345,6 +367,8 @@ TRAE CLI has no own skills directory: any remainder is a conflict naming the
 app and skill. Align the readers' selections to resolve it. A conflicting
 shared bundle is preserved, and the sync exits with an error.
 Claude Code and the Trae IDE applications keep their own skills directories.
+Antigravity CLI reads the project `.agents/skills` but keeps user skills in its
+own `~/.gemini/config/skills`.
 
 Choose an app's own directory explicitly with:
 
@@ -361,8 +385,8 @@ app's selection from the shared directory. Cursor and OpenCode can also read
 Claude's skills through their native compatibility paths.
 
 Own skill destinations include `.codex/skills`, `.cursor/skills`,
-`.config/opencode/skills`, `.pi/agent/skills`, `.dsh/skills` and
-`.config/devin/skills` under the user
+`.config/opencode/skills`, `.pi/agent/skills`, `.dsh/skills`,
+`.config/devin/skills` and `.gemini/config/skills` under the user
 home; OpenCode uses its platform configuration directory on Windows. Their
 project destinations are `.codex/skills`, `.cursor/skills`, `.opencode/skills`,
 `.pi/skills`, `.dsh/skills` and `.devin/skills`. When a destination changes, ASB writes the new
@@ -412,9 +436,7 @@ Custom skills targets declare shared readership separately for each scope.
 `project_parent_dir` name optional own directories for skills outside the
 shared selection. Set `parent_dir` or `shared = true` for user scope.
 
-For example, Grok reads both shared directories and has own directories,
-while Antigravity CLI uses its own global directory and the shared project
-directory:
+For example, Grok reads both shared directories and has own directories:
 
 ```toml
 [targets.grok]
@@ -424,13 +446,6 @@ detect = "~/.grok"
 parent_dir = "~/.grok/skills"
 shared = true
 project_parent_dir = ".grok/skills"
-project_shared = true
-
-[targets.agy]
-detect = "~/.gemini/antigravity-cli"
-
-[targets.agy.skills]
-parent_dir = "~/.gemini/config/skills"
 project_shared = true
 ```
 
@@ -442,8 +457,7 @@ satisfy it. Other applications pointing at the same own directory must agree
 on its selection; conflicting bundles are preserved instead of combining
 selections that would expose excluded skills.
 
-The paths follow the [Grok skill documentation](https://docs.x.ai/build/features/skills-plugins-marketplaces)
-and [Antigravity skill documentation](https://antigravity.google/docs/skills).
+The paths follow the [Grok skill documentation](https://docs.x.ai/build/features/skills-plugins-marketplaces).
 Grok must trust a project before its project skills become available. ASB
 distributes files; it does not change application trust settings.
 
@@ -534,11 +548,14 @@ cache and should not be deleted to refresh library content.
 
 MCP definitions live in `ASB_HOME/mcp.json` under `mcpServers`. ASB masks
 credential values in `explain` and report output while preserving environment
-variable names.
+variable names, and shows URLs in server values, such as `url`, `serverUrl` or
+an argument, without userinfo, query string or fragment.
 
-A recorded server is reclaimed while its value equals the last managed value. A
-hand-written server sharing a library id you have not selected is never read,
-written, or removed. Selecting that id is the instruction to put the library's
+A server key ASB recorded is removed once no selection puts a server there,
+even if its value was edited since. Without a record, ASB removes a key only
+while it holds the library's exact render, and reports an edited copy as left
+behind. A hand-written server sharing a library id you have not selected is
+never read, written, or removed. Selecting that id is the instruction to put the library's
 definition at that key, and the value there is replaced. ASB does not create
 empty MCP host files, and an existing empty container is evidence of nothing.
 An owned value is replaced whole rather than merged, so a drifted one
@@ -547,6 +564,26 @@ conflicts instead of absorbing unknown foreign subkeys.
 Writers preserve unrelated bytes in shared JSON, JSONC, YAML, and TOML hosts.
 They cannot restore comments or formatting already removed by an earlier
 whole-file writer.
+
+### Server names
+
+Codex, Cursor, Trae, Trae CN, TRAE CLI, Pi and Antigravity accept only
+`[a-zA-Z0-9_-]` in server names, so ASB stores each server there under a key
+with every other character replaced by `-`. The other applications store the
+id as written. A plugin server's id, `plugin:server` or
+`plugin@marketplace:server`, is shortened first: a marketplace equal to the
+plugin is dropped, and then a plugin that the server name already starts with.
+`poki:poki-mcp` is stored as `poki-mcp`, `xcode:xcode` as `xcode` and
+`cloudflare@cloudflare:cloudflare` as `cloudflare`, while `alpha@shop:search`
+stays `alpha-shop-search`. Antigravity names each tool
+`mcp_<plugin>_<server>_<tool>` within 64 characters, so a short key leaves room
+for tool names.
+
+Two selected ids that become one key, such as `poki` and `poki:poki`, fail that
+application's MCP sync until one leaves the selection. When a server's key
+changes, as it does for these shorter names, the next sync writes the new key
+and removes the old one it recorded in the same pass. `asb explain` finds a
+server by its stored key as well as its id.
 
 ### Project MCP activation
 
@@ -559,12 +596,19 @@ branch. Plain sync does not grant new approvals. Local disabled entries and
 explicit `enableAllProjectMcpServers` settings take precedence. When a server
 leaves the selection, ASB removes only the approvals it added.
 
-For a custom `[targets.agy.mcp]` destination at
-`.agents/plugins/asb/mcp_config.json` or `.agents/plugins/asb-mcp/mcp_config.json`,
-`asb sync -P <project>` creates a missing Antigravity plugin manifest beside
-the selected servers. Use the shorter directory to leave room for tool names.
-ASB preserves existing manifests and refuses to activate a directory with
-unrelated files or servers. It retires its own manifest with the last server.
+Antigravity loads project MCP servers only from a plugin. When
+`asb sync -P <project>` leaves `.agents/plugins/asb/mcp_config.json` holding
+only the selected servers, in a directory that holds nothing else, ASB creates
+`plugin.json` beside it. The check reads the file as the run leaves it, so a
+renamed key and a new manifest land in one pass. Neither a manifest nor a Claude
+Code approval is written while another application sharing the host has
+replaced one of the servers it names. ASB preserves an existing
+manifest and refuses to activate a directory with unrelated files or servers.
+It retires its own manifest with the last server. A `[targets.agy]` project
+destination of `.agents/plugins/asb-mcp/mcp_config.json` is activated the same
+way. After you move to `asb`, the first sync writes the new plugin, and the
+next one retires the servers and manifest in `asb-mcp`, leaving an empty
+`mcp_config.json` there for you to delete.
 
 ## Project configuration
 
@@ -681,23 +725,22 @@ copy written for Cursor would run each hook twice.
 
 ### Antigravity hooks
 
-Antigravity CLI loads hooks from plugins, so its hooks target is a dedicated
-plugin directory that ASB manages:
+Antigravity CLI loads hooks from plugins, so the built-in `agy` target writes
+them to a dedicated plugin directory that ASB manages:
+`~/.gemini/config/plugins/asb-hooks`, and `.agents/plugins/asb-hooks` in a
+project. A custom target takes the same layout with its own directories:
 
 ```toml
-[targets.agy]
-detect = "~/.gemini/antigravity-cli"
-
-[targets.agy.hooks]
+[targets.my-agent.hooks]
 dialect = "antigravity"
-plugin_dir = "~/.gemini/config/plugins/asb-hooks"
-project_plugin_dir = ".agents/plugins/asb-hooks"
+plugin_dir = "~/.my-agent/plugins/asb-hooks"
+project_plugin_dir = ".my-agent/plugins/asb-hooks"
 ```
 
 `dialect` and `plugin_dir` are required, and `project_plugin_dir` is the
-project destination. Keep the directory separate from an Antigravity MCP plugin
-such as `.agents/plugins/asb`: a hooks directory equal to the directory holding
-the same target's MCP `config_path` or `project_config_path` is a configuration
+project destination. Keep the directory separate from an MCP plugin such as
+`.agents/plugins/asb`: a hooks directory equal to the directory holding the
+same target's MCP `config_path` or `project_config_path` is a configuration
 error.
 
 Antigravity's hook events and handlers differ from Claude Code's, so ASB does

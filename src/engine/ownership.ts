@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { AGENTS_SKILLS_UNION } from './apps.js';
+import { AGENTS_SKILLS_UNION, mcpDiskKey, mcpKeyPath } from './apps.js';
 import { type ComponentType, ConfigError } from './config.js';
-import { sanitizeMcpName } from './dialects.js';
 import type { Component } from './library.js';
 import {
   type Action,
@@ -272,9 +271,8 @@ export function desiredSlices(input: PlanInput, actions: readonly Action[]): Own
         if (!component.server) continue;
         const value = target.dialect(component.server);
         if (value === null) continue;
-        const id = target.sanitize ? sanitizeMcpName(component.id) : component.id;
+        const key = mcpDiskKey(target, component.id);
         const field = target.keyField ?? 'name';
-        const array = target.structure === 'keyed-array';
         add({
           app,
           type: 'mcp',
@@ -283,9 +281,9 @@ export function desiredSlices(input: PlanInput, actions: readonly Action[]): Own
           root: target.root(config.homes),
           refs: [reference(component)],
           shape: 'key',
-          hash: sliceHash(array ? { ...value, [field]: id } : value),
+          hash: sliceHash(target.structure === 'keyed-array' ? { ...value, [field]: key } : value),
           format: target.format,
-          keyPath: array ? [keyedArraySegment(target.rootKey, field, id)] : [target.rootKey, id],
+          keyPath: mcpKeyPath(target, key),
         });
       }
     }
@@ -293,22 +291,24 @@ export function desiredSlices(input: PlanInput, actions: readonly Action[]): Own
   for (const action of actions) {
     const { app, path: target, root, mcpActivation } = action;
     if (!mcpActivation || !app || !target || !root) continue;
-    const refs = components(app, 'mcp')
-      .filter((c) => mcpActivation.ids.includes(c.id))
-      .map(reference);
+    const { kind, servers } = mcpActivation;
+    const keyOf = new Map(servers.map((server) => [server.id, server.key]));
+    const activated = components(app, 'mcp').filter((c) => keyOf.has(c.id));
     const common = { app, type: 'mcp' as const, path: target, root };
-    if (app === 'agy' && action.content) {
+    if (kind === 'plugin' && action.content) {
+      const refs = activated.map(reference);
       add({ ...common, id: null, shape: 'file', hash: hashContent(action.content), refs });
-    } else if (app === 'claude-code') {
-      for (const ref of refs) {
+    } else if (kind === 'approvals') {
+      for (const component of activated) {
+        const key = keyOf.get(component.id) as string;
         add({
           ...common,
-          id: ref.id,
-          refs: [ref],
+          id: component.id,
+          refs: [reference(component)],
           shape: 'key',
           format: 'json',
-          keyPath: [keyedArraySegment('enabledMcpjsonServers', '', ref.id)],
-          hash: sliceHash(ref.id),
+          keyPath: [keyedArraySegment('enabledMcpjsonServers', '', key)],
+          hash: sliceHash(key),
         });
       }
     }

@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parse as parseToml } from '@iarna/toml';
-import { codexServer, opencodeServer, renderCodexTable } from '../src/engine/dialects.js';
+import {
+  antigravityServer,
+  codexServer,
+  opencodeServer,
+  renderCodexTable,
+  sanitizeMcpName,
+} from '../src/engine/dialects.js';
 import {
   applyKeysEdits,
   parseStructured,
@@ -185,4 +191,58 @@ test('opencode: a local server becomes an argv array and a remote one keeps url 
     opencodeServer({ type: 'http', url: 'https://example.com', headers: { A: 'b' }, command: 'x' }),
     { type: 'remote', url: 'https://example.com', headers: { A: 'b' }, enabled: true }
   );
+});
+
+test('sanitized names drop a plugin or marketplace the server name already repeats', () => {
+  const cases: [string, string][] = [
+    ['plain', 'plain'],
+    ['my.server', 'my-server'],
+    ['my.server:one/two', 'my-server-one-two'],
+    ['poki:poki', 'poki'],
+    ['poki:poki-mcp', 'poki-mcp'],
+    ['poki:poki_mcp', 'poki_mcp'],
+    ['poki:pokidex', 'poki-pokidex'],
+    ['xcode:xcode', 'xcode'],
+    ['cloudflare@cloudflare:cloudflare', 'cloudflare'],
+    ['pack@pack:tool', 'pack-tool'],
+    ['alpha@shop:search', 'alpha-shop-search'],
+    ['pack@shop:pack', 'pack-shop-pack'],
+    ['my.plugin:my.plugin-mcp', 'my-plugin-mcp'],
+    ['a:b:c', 'a-b-c'],
+    [':server', '-server'],
+    ['plugin:', 'plugin-'],
+  ];
+  for (const [id, key] of cases) assert.equal(sanitizeMcpName(id), key, id);
+});
+
+test('antigravity: native stdio and HTTP fields only, and no SSE server', () => {
+  assert.deepEqual(
+    antigravityServer({
+      type: 'stdio',
+      description: 'd',
+      command: 'npx',
+      args: ['-y', 'x'],
+      env: { TOKEN: 't' },
+      cwd: '/srv',
+      disabled: true,
+      timeout: 5,
+    }),
+    { command: 'npx', args: ['-y', 'x'], env: { TOKEN: 't' }, cwd: '/srv', disabled: true }
+  );
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: Antigravity's literal variable placeholder
+  const auth = 'Bearer ${KEY}';
+  const variables = [{ name: 'KEY', title: 'Key' }];
+  assert.deepEqual(
+    antigravityServer({
+      type: 'http',
+      url: 'https://x/mcp',
+      headers: { Authorization: auth },
+      variables,
+    }),
+    { url: 'https://x/mcp', headers: { Authorization: auth }, variables }
+  );
+  assert.deepEqual(antigravityServer({ serverUrl: 'https://x/mcp' }), {
+    serverUrl: 'https://x/mcp',
+  });
+  assert.equal(antigravityServer({ type: 'sse', url: 'https://x/sse' }), null);
 });

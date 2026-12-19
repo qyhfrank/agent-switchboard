@@ -19,8 +19,8 @@ import {
 } from './helpers/scratch.js';
 
 /**
- * Antigravity hooks: a custom `[targets.<id>.hooks]` cell with
- * `dialect = "antigravity"` distributes each hook's native
+ * Antigravity hooks: the builtin `agy` row, or a custom `[targets.<id>.hooks]`
+ * cell with `dialect = "antigravity"`, distributes each hook's native
  * `dialects.antigravity` variant as a named entry of a dedicated plugin's
  * `hooks.json`, with `plugin.json` beside it and bundles under `bundles/`.
  * Claude-style hooks are never translated for it.
@@ -267,6 +267,30 @@ test('user sync writes the plugin, renders only native variants and skips Claude
 
     const status = await runMain(['status']);
     assert.equal(status.code, 0, status.err);
+  });
+});
+
+test('the builtin agy row adopts the plugin a [targets.agy] table wrote', async () => {
+  await withScratchHomes(async (homes) => {
+    seedLibrary(homes);
+    writeUserConfig(homes, config(['agy'], ['guard', 'reminder']));
+    assert.equal((await runSync()).exitCode, 0);
+
+    writeUserConfig(homes, config(['agy'], ['guard', 'reminder'], ''));
+    const report = await runSync();
+    assert.equal(report.exitCode, 0, JSON.stringify(report.entries, null, 2));
+    assert.deepEqual(
+      agyRows(report).filter((entry) => entry.outcome !== 'unchanged'),
+      []
+    );
+    assert.deepEqual(readJson(path.join(pluginDir(homes), 'hooks.json')), {
+      guard: GUARD_ENTRY,
+      reminder: REMINDER_ENTRY,
+    });
+
+    writeUserConfig(homes, config(['agy'], [], ''));
+    assert.equal((await runSync()).exitCode, 0);
+    assert.equal(fs.existsSync(pluginDir(homes)), false);
   });
 });
 

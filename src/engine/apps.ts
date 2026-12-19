@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ConfigError, type CustomTargetSpec, type Homes, type ResolvedConfig } from './config.js';
 import {
+  antigravityServer,
   codexAgentConfigValue,
   codexServer,
   devinServer,
@@ -31,6 +32,7 @@ import {
   renderPiCommand,
   renderTraecliAgent,
   renderTraecliCommand,
+  sanitizeMcpName,
   tomlServer,
   traeServer,
   transformMcpServer,
@@ -38,7 +40,7 @@ import {
   wrapMdcFrontmatter,
 } from './dialects.js';
 import type { Component, HookEventMap } from './library.js';
-import type { KeysFormat } from './shapes.js';
+import { type KeysFormat, keyedArraySegment } from './shapes.js';
 import type { NativeTarget } from './sources.js';
 
 /**
@@ -57,6 +59,11 @@ function devinRoot(agentsHome: string): string {
   return process.platform === 'win32'
     ? path.join(agentsHome, 'AppData', 'Roaming', 'devin')
     : path.join(agentsHome, '.config', 'devin');
+}
+
+/** Antigravity CLI's user configuration directory. */
+function antigravityRoot(agentsHome: string): string {
+  return path.join(agentsHome, '.gemini', 'config');
 }
 
 function vendorDataDir(agentsHome: string, appName: string): string {
@@ -215,6 +222,28 @@ export interface McpTargetRow {
   render?(keyPath: readonly string[], value: McpServerValue): string;
   /** A minimal host may be materialized when the document is absent. */
   create: boolean;
+  /**
+   * How an explicit project run makes the servers it wrote active. `plugin`:
+   * the project host is the `mcp_config.json` of a plugin directory asb
+   * dedicates to it, activated by a `plugin.json` beside it. `approvals`:
+   * `--approve-mcp` records the servers in the project's local settings.
+   */
+  projectActivation?: 'plugin' | 'approvals';
+}
+
+/** The key a server occupies in this row's host. */
+export function mcpDiskKey(row: Pick<McpTargetRow, 'sanitize'>, id: string): string {
+  return row.sanitize ? sanitizeMcpName(id) : id;
+}
+
+/** Key path of the server stored under `key` in this row's host. */
+export function mcpKeyPath(
+  row: Pick<McpTargetRow, 'rootKey' | 'structure' | 'keyField'>,
+  key: string
+): string[] {
+  return row.structure === 'keyed-array'
+    ? [keyedArraySegment(row.rootKey, row.keyField ?? 'name', key)]
+    : [row.rootKey, key];
 }
 
 /**
@@ -341,6 +370,7 @@ export const APP_ROWS: readonly AppRow[] = [
       projectPath: (root) => path.join(root, '.mcp.json'),
       // Claude Code accepts colons and dots in server names.
       sanitize: false,
+      projectActivation: 'approvals',
     },
     native: {
       bin: 'claude',
@@ -756,6 +786,46 @@ export const APP_ROWS: readonly AppRow[] = [
       purpose: 'Devin also loads Claude Code rules, skills, MCP servers and hooks',
     },
   },
+  {
+    // Antigravity CLI. Project skills come from the shared .agents/skills;
+    // project MCP servers and hooks each live in a plugin directory asb
+    // dedicates to them under .agents/plugins.
+    id: 'agy',
+    detectDir: (homes) => path.join(homes.agentsHome, '.gemini', 'antigravity-cli'),
+    rules: {
+      root: (homes) => antigravityRoot(homes.agentsHome),
+      path: (homes) => path.join(antigravityRoot(homes.agentsHome), 'AGENTS.md'),
+      render: rawBody,
+      dedicated: true,
+    },
+    skills: {
+      projectShared: true,
+      root: (homes) => antigravityRoot(homes.agentsHome),
+      dir: (homes) => path.join(antigravityRoot(homes.agentsHome), 'skills'),
+      reserved: [],
+    },
+    hooks: {
+      root: (homes) => path.join(antigravityRoot(homes.agentsHome), 'plugins', 'asb-hooks'),
+      path: (homes) =>
+        path.join(antigravityRoot(homes.agentsHome), 'plugins', 'asb-hooks', 'hooks.json'),
+      bundleDir: (homes) =>
+        path.join(antigravityRoot(homes.agentsHome), 'plugins', 'asb-hooks', 'bundles'),
+      projectPath: (root) => path.join(root, '.agents', 'plugins', 'asb-hooks', 'hooks.json'),
+      projectBundleDir: (root) => path.join(root, '.agents', 'plugins', 'asb-hooks', 'bundles'),
+      deleteWhenEmpty: true,
+      dialect: 'antigravity',
+    },
+    mcp: {
+      ...JSON_MCP_ROW,
+      root: (homes) => antigravityRoot(homes.agentsHome),
+      path: (homes) => path.join(antigravityRoot(homes.agentsHome), 'mcp_config.json'),
+      projectPath: (root) => path.join(root, '.agents', 'plugins', 'asb', 'mcp_config.json'),
+      // Antigravity derives tool names from the key and accepts no colons.
+      sanitize: true,
+      dialect: antigravityServer,
+      projectActivation: 'plugin',
+    },
+  },
 ];
 
 export function appRow(id: string): AppRow | undefined {
@@ -788,6 +858,33 @@ function customEntryRow(
         spec.frontmatter as FrontmatterTransformSpec | undefined
       ),
   };
+}
+
+/**
+ * A `[targets.agy.mcp]` table written before `agy` was builtin and naming
+ * Antigravity's own hosts gets the builtin's key names and server fields, and
+ * a project plugin path its plugin activation, so a configuration that still
+ * carries it writes what Antigravity loads. The table's own `defaults` and
+ * `env_transform` still apply on top. Null for any other target.
+ * Compatibility only: remove once configurations no longer carry
+ * `[targets.agy.mcp]`.
+ */
+function legacyAntigravityMcp(
+  id: string,
+  mcp: NonNullable<CustomTargetSpec['mcp']>,
+  homes: Homes
+): Pick<McpTargetRow, 'sanitize' | 'projectActivation'> | null {
+  if (id !== 'agy') return null;
+  const plugin =
+    mcp.project_config_path !== undefined &&
+    /^\.agents\/plugins\/(asb|asb-mcp)\/mcp_config\.json$/.test(
+      path.posix.normalize(mcp.project_config_path.replaceAll('\\', '/'))
+    );
+  const global =
+    customPath(mcp.config_path, homes) ===
+    path.join(antigravityRoot(homes.agentsHome), 'mcp_config.json');
+  if (!plugin && !global) return null;
+  return { sanitize: true, ...(plugin ? { projectActivation: 'plugin' as const } : {}) };
 }
 
 function compileCustomRow(id: string, spec: CustomTargetSpec, homes: Homes): AppRow {
@@ -856,6 +953,7 @@ function compileCustomRow(id: string, spec: CustomTargetSpec, homes: Homes): App
     const envTransform = mcp.env_transform
       ? { keyName: mcp.env_transform.key_name, valueName: mcp.env_transform.value_name }
       : undefined;
+    const antigravity = legacyAntigravityMcp(id, mcp, homes);
     row.mcp = {
       root: (homes) => path.dirname(customPath(mcp.config_path, homes)),
       path: (homes) => customPath(mcp.config_path, homes),
@@ -869,39 +967,46 @@ function compileCustomRow(id: string, spec: CustomTargetSpec, homes: Homes): App
       structure: mcp.structure ?? 'record',
       keyField: mcp.key_field ?? 'name',
       sanitize: false,
-      dialect: (server) =>
-        transformMcpServer(server, {
-          ...(envTransform ? { envTransform } : {}),
-          ...(mcp.defaults ? { defaults: mcp.defaults } : {}),
-        }),
+      dialect: (server) => {
+        const native = antigravity ? antigravityServer(server) : server;
+        return native === null
+          ? null
+          : transformMcpServer(native, {
+              ...(envTransform ? { envTransform } : {}),
+              ...(mcp.defaults ? { defaults: mcp.defaults } : {}),
+            });
+      },
       credentialKeys: MCP_CREDENTIAL_KEYS,
       ...(envTransform ? { envKeyName: envTransform.keyName ?? 'key' } : {}),
       create: true,
+      ...antigravity,
     };
   }
   return row;
 }
 
-/** Builtins plus strict config-defined rows, preserving existing WorkBuddy targets. */
+/**
+ * Builtins that shipped after a custom target of the same id was the way to
+ * reach the app. An explicit `[targets.<id>]` keeps replacing the builtin row
+ * until its owner removes it.
+ */
+const OVERRIDABLE_BUILTINS: ReadonlySet<string> = new Set(['workbuddy', 'agy']);
+
+/** Builtins plus strict config-defined rows, preserving pre-builtin targets. */
 export function appRows(
   config: Pick<ResolvedConfig, 'targets' | 'apps' | 'homes' | 'project'>
 ): readonly AppRow[] {
   const builtin = new Set(APP_ROWS.map((row) => row.id));
   const custom: AppRow[] = [];
   for (const [id, spec] of Object.entries(config.targets)) {
-    if (builtin.has(id) && id !== 'workbuddy') {
+    if (builtin.has(id) && !OVERRIDABLE_BUILTINS.has(id)) {
       throw new ConfigError(
         `Invalid configuration: target id "${id}" collides with builtin "${id}"; choose another id.`
       );
     }
     custom.push(compileCustomRow(id, spec, config.homes));
   }
-  // Read pre-builtin WorkBuddy configurations without changing their destinations.
-  // The explicit target remains authoritative until its owner removes it.
-  const rows = [
-    ...APP_ROWS.filter((row) => row.id !== 'workbuddy' || !config.targets.workbuddy),
-    ...custom,
-  ];
+  const rows = [...APP_ROWS.filter((row) => !config.targets[row.id]), ...custom];
   for (const [id, override] of Object.entries(config.apps.overrides)) {
     const destination = override.skills?.destination;
     if (destination === undefined) continue;

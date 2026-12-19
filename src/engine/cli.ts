@@ -81,6 +81,7 @@ import {
   preflightProjectActions,
   STATUS_TYPES,
   type SyncCapture,
+  settleMcpActivation,
 } from './plan.js';
 import {
   type ActionEntry,
@@ -466,22 +467,17 @@ function captureFor(
       }
     }
     capture.mcp[appId] = captured;
-    if (
-      project &&
-      appId === 'agy' &&
-      path.dirname(path.dirname(hostPath)) === path.join(project.root, '.agents/plugins') &&
-      path.basename(hostPath) === 'mcp_config.json' &&
-      ['asb', 'asb-mcp'].includes(path.basename(path.dirname(hostPath)))
-    ) {
+    if (project && row.projectActivation === 'plugin') {
       const dir = path.dirname(hostPath);
-      const marker = path.join(dir, 'plugin.json');
-      captureFile(project.root, marker, true);
+      const manifest = path.join(dir, 'plugin.json');
+      captureFile(project.root, manifest, true);
       const files = captured.escapes ? null : !fs.existsSync(dir) ? [] : listTargetFiles(dir);
-      capture.agyPlugin = {
-        marker,
+      captured.plugin = {
+        manifest,
         dedicated:
-          files?.every((file) => file.rel === 'mcp_config.json' || file.rel === 'plugin.json') ===
-          true,
+          files?.every(
+            (file) => file.rel === path.basename(hostPath) || file.rel === 'plugin.json'
+          ) === true,
       };
     }
   }
@@ -688,7 +684,7 @@ export function executeAction(action: Action, project?: ProjectGuard): ActionEnt
       const { host, hash } = action.mcpActivation;
       try {
         if (
-          action.app === 'agy' &&
+          action.mcpActivation.kind === 'plugin' &&
           fs.readdirSync(path.dirname(host)).some((name) => name !== path.basename(host))
         )
           return failure('conflict', 'foreign', 'The plugin directory contains unrelated files');
@@ -1644,7 +1640,7 @@ export async function runSync(opts: SyncOptions = {}, heldLock?: RunLock): Promi
           keyEdits: undefined,
         };
       });
-      actions = groupKeyActions(actions);
+      actions = settleMcpActivation(groupKeyActions(actions), capture);
       if (project) actions = preflightProjectActions(actions, project);
 
       const phaseScope: ReportEntry['scope'] = userPhase ? 'user' : 'project';

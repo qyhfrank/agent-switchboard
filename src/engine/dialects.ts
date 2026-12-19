@@ -651,13 +651,35 @@ export function filterDevinHooks(hooks: HookEventMap): HookEventMap {
 
 export type McpServerValue = Record<string, unknown>;
 
+function mcpNameChars(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_-]/g, '-');
+}
+
 /**
- * `sanitizeMcpName`: apps that reject anything outside
- * `[a-zA-Z0-9_-]` get the rewritten key, and that key is the one compared
- * against the render — it is what is on disk.
+ * The key an app that rejects names outside `[a-zA-Z0-9_-]` stores a server
+ * under; that key, not the id, is compared against the render. A plugin id
+ * (`plugin:server` or `plugin@marketplace:server`) drops a marketplace that
+ * repeats the plugin, and then a plugin the server name already starts with,
+ * so `poki:poki-mcp` is `poki-mcp` and `cloudflare@cloudflare:cloudflare` is
+ * `cloudflare`. The key is short because apps such as Antigravity also spend
+ * it in every tool name they derive from the server.
  */
 export function sanitizeMcpName(name: string): string {
-  return name.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const colon = name.indexOf(':');
+  if (colon <= 0 || colon === name.length - 1) return mcpNameChars(name);
+  const head = name.slice(0, colon);
+  const server = mcpNameChars(name.slice(colon + 1));
+  const at = head.indexOf('@');
+  const plugin = at < 0 ? head : head.slice(0, at);
+  const marketplace = at < 0 || head.slice(at + 1) === plugin ? null : head.slice(at + 1);
+  if (marketplace !== null) return mcpNameChars(`${plugin}@${marketplace}:${server}`);
+  const prefix = mcpNameChars(plugin);
+  if (
+    prefix.length > 0 &&
+    (server === prefix || server.startsWith(`${prefix}-`) || server.startsWith(`${prefix}_`))
+  )
+    return server;
+  return `${prefix}-${server}`;
 }
 
 /**
@@ -683,6 +705,28 @@ export function verbatimServer(server: McpServerValue): McpServerValue {
 export function devinServer(server: McpServerValue): McpServerValue {
   if (server.type === 'http' || server.type === 'sse') return { ...server, transport: server.type };
   return server;
+}
+
+const ANTIGRAVITY_SERVER_FIELDS = [
+  'command',
+  'args',
+  'env',
+  'cwd',
+  'url',
+  'serverUrl',
+  'headers',
+  'disabled',
+  'variables',
+] as const;
+
+/**
+ * Antigravity runs stdio (`command`) and Streamable HTTP (`url`, or the legacy
+ * `serverUrl`) servers and reads only its own fields, so the library's `type`
+ * and `description` are dropped. It cannot reach a legacy SSE server, which
+ * renders as nothing.
+ */
+export function antigravityServer(server: McpServerValue): McpServerValue | null {
+  return server.type === 'sse' ? null : pickFields(server, ANTIGRAVITY_SERVER_FIELDS);
 }
 
 export function piServer(server: McpServerValue): McpServerValue | null {

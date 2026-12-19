@@ -329,7 +329,7 @@ ASB reads and adapts the Claude Code plugin format for cross-agent distribution.
 | Portable lifecycle | Claude Code plugin enable or disable | Global `[plugins]` plus per-application plugin selection |
 | Native lifecycle | Claude Code plugin manager | Target `native_plugins` selection for Claude Code or Codex |
 | Distribution targets | Claude Code only | All active applications (Cursor, Codex, OpenCode, etc.) |
-| Name sanitization | N/A | `sanitizeServerKeys()` replaces `[^a-zA-Z0-9_-]` with `-` for Cursor/Codex |
+| Name sanitization | N/A | `sanitizeMcpName()` drops a repeated marketplace or plugin prefix, then replaces `[^a-zA-Z0-9_-]` with `-`, for apps such as Codex, Cursor and Antigravity |
 | Hook runtime | Full Claude Code hook schema | Claude Code receives full hook config; Codex receives the command-only subset and requires `/hooks` review |
 | `strict` authority | `plugin.json` when `true`; marketplace when `false` | Marketplace entry when `true`; `plugin.json` when `false`, with field-level fallback |
 

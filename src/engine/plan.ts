@@ -6,6 +6,8 @@ import {
   type EntryTargetRow,
   type HooksTargetRow,
   type McpTargetRow,
+  mcpDiskKey,
+  mcpKeyPath,
   ownSkills,
   type RulesTargetRow,
 } from './apps.js';
@@ -18,16 +20,11 @@ import {
   SELECTION_TYPES,
   selectedPluginIds,
 } from './config.js';
-import {
-  preferHomeVar,
-  renderAntigravityHook,
-  resolveHookDir,
-  sanitizeMcpName,
-} from './dialects.js';
+import { preferHomeVar, renderAntigravityHook, resolveHookDir } from './dialects.js';
 import { hookGroupOwner, stripLegacyMarkerLines } from './hooks.js';
 import type { Component, HookEventMap, LibraryInventory } from './library.js';
 import { type NativePlanInput, type NativeWork, planNative } from './native.js';
-import { FAILING_OUTCOMES, type Outcome } from './report.js';
+import { FAILING_OUTCOMES, type Outcome, redactCredentials } from './report.js';
 import {
   applyKeysEdits,
   type BundleFile,
@@ -116,6 +113,11 @@ export interface CapturedMcpHost {
   tables: string[][];
   /** Parent chain of the host path resolves outside the app root. */
   escapes?: boolean;
+  /**
+   * Project hosts a row activates as a plugin: the `plugin.json` beside the
+   * host, and whether the directory holds nothing but the two of them.
+   */
+  plugin?: { manifest: string; dedicated: boolean };
 }
 
 export interface SyncCapture {
@@ -135,9 +137,24 @@ export interface SyncCapture {
   mcp: Record<string, CapturedMcpHost>;
   /** Global Codex TOML captured separately from the project MCP host. */
   projectTrust?: CapturedMcpHost;
-  agyPlugin?: { marker: string; dedicated: boolean };
   /** User-scope settings document per app id with a settings row. */
   settings: Record<string, CapturedMcpHost>;
+}
+
+/** One server an activation names: its id, where it sits and the value it must hold. */
+export interface ActivatedServer {
+  id: string;
+  key: string;
+  keyPath: string[];
+  value: unknown;
+}
+
+export interface McpActivation {
+  kind: NonNullable<McpTargetRow['projectActivation']>;
+  servers: ActivatedServer[];
+  host: string;
+  format: KeysFormat;
+  hash: string;
 }
 
 export interface Action {
@@ -190,7 +207,11 @@ export interface Action {
   members?: string[];
   /** Project-triggered work outside the project root (Codex trust). */
   projectAction?: boolean;
-  mcpActivation?: { ids: string[]; host: string; hash: string };
+  /**
+   * Project MCP activation for `servers` in `host`. Apply refuses when the
+   * host no longer hashes to `hash`.
+   */
+  mcpActivation?: McpActivation;
   /**
    * After a successful remove, directories this left empty are deleted from
    * the target's parent up to and including this one.
@@ -3070,14 +3091,9 @@ function planMcpHost(
   owns?: PlanInput['owns']
 ): McpHostPlan {
   const slices: McpSlice[] = [];
-  const diskIdFor = (id: string): string => (row.sanitize ? sanitizeMcpName(id) : id);
+  const diskIdFor = (id: string): string => mcpDiskKey(row, id);
   const identityField = row.keyField ?? 'name';
-  const keyPathFor = (id: string): string[] => {
-    const diskId = diskIdFor(id);
-    return row.structure === 'keyed-array'
-      ? [keyedArraySegment(row.rootKey, identityField, diskId)]
-      : [row.rootKey, diskId];
-  };
+  const keyPathFor = (id: string): string[] => mcpKeyPath(row, diskIdFor(id));
 
   // Two ids that sanitize to one key would take turns owning it and silently
   // erase each other; the run reports it as this app's failure.
@@ -3284,10 +3300,7 @@ function planMcpHost(
           : [];
     for (const serverKey of presentServerKeys) {
       if (desiredServerKeys.has(serverKey)) continue;
-      const keyPath =
-        row.structure === 'keyed-array'
-          ? [keyedArraySegment(row.rootKey, identityField, serverKey)]
-          : [row.rootKey, serverKey];
+      const keyPath = mcpKeyPath(row, serverKey);
       const current = valueAtKeyPath(captured.root, keyPath);
       const problem = unspliceable(keyPath);
       slices.push(
@@ -3325,10 +3338,18 @@ function planMcpHost(
  * Zero selected servers plan no MCP file anywhere — an empty desired set never
  * creates a host.
  */
-export function planMcp(input: PlanInput): Action[] {
-  const { config, inventory, capture, table } = input;
-  const actions: Action[] = [];
+/** The MCP hosts one run plans, shared by sync and explain so they cannot diverge. */
+interface McpRunHosts {
+  byId: ReadonlyMap<string, Component>;
+  rows: { app: string; row: McpTargetRow; selected: string[] }[];
+  /** Selected ids the library does not define. */
+  missing: ReadonlySet<string>;
+  /** `<host path>::<key>` for every key a selected server occupies. */
+  wanted: ReadonlySet<string>;
+}
 
+function mcpRunHosts(input: PlanInput): McpRunHosts {
+  const { config, inventory, capture, table } = input;
   const byId = new Map(
     inventory.components
       .filter((component) => component.type === 'mcp')
@@ -3339,8 +3360,8 @@ export function planMcp(input: PlanInput): Action[] {
   );
   const assumeInstalled = new Set(config.apps.assumeInstalled);
 
-  const rows: { app: string; row: McpTargetRow; selected: string[] }[] = [];
-  const missingUnion = new Set<string>();
+  const rows: McpRunHosts['rows'] = [];
+  const missing = new Set<string>();
   const enabledApps = new Set(config.apps.enabled);
   // A project run visits every app that has a host in the tree, so the keys it
   // wrote for an app the user has since dropped come out of that app's file.
@@ -3358,7 +3379,7 @@ export function planMcp(input: PlanInput): Action[] {
     if (!enabled && capture.mcp[appId]?.exists !== true) continue;
     const selected = enabled ? input.selection(appId, 'mcp') : [];
     for (const id of selected) {
-      if (!byId.has(id) && !failedIds.has(id)) missingUnion.add(id);
+      if (!byId.has(id) && !failedIds.has(id)) missing.add(id);
     }
     // Nothing to write and no library server that could be sitting at one of
     // these keys: a document asb has no business in is not read for problems
@@ -3381,10 +3402,17 @@ export function planMcp(input: PlanInput): Action[] {
       return selected.flatMap((id) => {
         const component = byId.get(id);
         if (!component?.server || row.dialect(component.server) === null) return [];
-        return [`${captured.path}::${row.sanitize ? sanitizeMcpName(id) : id}`];
+        return [`${captured.path}::${mcpDiskKey(row, id)}`];
       });
     })
   );
+  return { byId, rows, missing, wanted };
+}
+
+export function planMcp(input: PlanInput): Action[] {
+  const { config, capture } = input;
+  const actions: Action[] = [];
+  const { byId, rows, missing: missingUnion, wanted } = mcpRunHosts(input);
 
   for (const id of missingUnion) {
     actions.push({
@@ -3474,16 +3502,23 @@ export function planMcp(input: PlanInput): Action[] {
       else wrote.push(slice.id);
     }
 
-    const active = [
-      ...wrote,
-      ...slices
-        .filter((slice) => slice.proven && slice.outcome === 'unchanged')
-        .map((slice) => slice.id),
-    ];
+    // The servers this host keeps, each with the value it must still hold
+    // when the activation applies.
+    const active = slices
+      .filter((slice) =>
+        slice.edit ? slice.outcome !== 'removed' : slice.proven && slice.outcome === 'unchanged'
+      )
+      .map((slice) => ({
+        id: slice.id,
+        key: mcpDiskKey(row, slice.id),
+        keyPath: slice.keyPath,
+        value: slice.desired,
+      }));
     const activate = (content: string) =>
       projectMcpActivation(
         input,
         app,
+        row,
         captured,
         active,
         content,
@@ -3536,20 +3571,34 @@ export function planMcp(input: PlanInput): Action[] {
   return actions;
 }
 
+/**
+ * Project activation for a row that declares one, over the servers this run
+ * leaves active in `host`. The hash and a new plugin's server check are
+ * settled against the host's final content by `settleMcpActivation`.
+ */
 function projectMcpActivation(
   input: PlanInput,
   app: string,
+  row: McpTargetRow,
   host: CapturedMcpHost,
-  ids: string[],
+  servers: ActivatedServer[],
   content: string,
   healthy: boolean
 ): Action[] {
   const { project, capture } = input;
-  if (!project || !ids.length || (app !== 'agy' && app !== 'claude-code')) return [];
+  const kind = row.projectActivation;
+  if (!project || !servers.length || !kind) return [];
   const root = project.root;
-  const activation = { ids, host: host.path, hash: hashContent(content) };
-  if (app === 'agy' && capture.agyPlugin) {
-    const { marker, dedicated } = capture.agyPlugin;
+  const activation = (activated: ActivatedServer[]): McpActivation => ({
+    kind,
+    servers: activated,
+    host: host.path,
+    format: row.format,
+    hash: hashContent(content),
+  });
+  if (kind === 'plugin') {
+    if (!host.plugin) return [];
+    const { manifest: marker, dedicated } = host.plugin;
     const target = capture.targets[marker];
     const manifest = `${JSON.stringify({ name: path.basename(path.dirname(marker)) })}\n`;
     const base = { app, type: 'mcp', id: null, path: marker };
@@ -3570,7 +3619,7 @@ function projectMcpActivation(
           ...base,
           op: 'none',
           outcome: 'unchanged',
-          mcpActivation: activation,
+          mcpActivation: activation(servers),
           content: manifest,
           root,
         },
@@ -3587,23 +3636,7 @@ function projectMcpActivation(
           reason: 'Name the project with -P to activate its MCP plugin',
         },
       ];
-    const doc = parseStructured(content, 'json').root;
-    if (
-      !dedicated ||
-      !doc ||
-      Object.keys(doc).some((k) => k !== 'mcpServers') ||
-      !isPlainObject(doc.mcpServers) ||
-      Object.keys(doc.mcpServers).some((name) => !ids.includes(name))
-    )
-      return [
-        {
-          ...base,
-          op: 'none',
-          outcome: 'conflict',
-          detail: 'foreign',
-          reason: 'Refusing to activate a plugin with unrelated files or servers',
-        },
-      ];
+    if (!dedicated) return [refuseActivation(base, PLUGIN_REFUSAL)];
     return [
       {
         ...base,
@@ -3615,17 +3648,16 @@ function projectMcpActivation(
         expectedHash: null,
         expectedLinkTarget: null,
         requiresPaths: [host.path],
-        mcpActivation: activation,
+        mcpActivation: activation(servers),
       },
     ];
   }
-  if (app !== 'claude-code') return [];
   const settings = capture.hooks[app];
   if (!settings) return [];
   const base = { app, type: 'mcp', id: null, path: settings.path };
   const key = 'enabledMcpjsonServers';
   const address = (name: string) => [keyedArraySegment(key, '', name)];
-  const managed = ids.filter((id) => input.owns?.(settings.path, address(id)));
+  const managed = servers.filter((server) => input.owns?.(settings.path, address(server.key)));
   const grant = healthy && project.explicit && project.approveMcp;
   if (!grant && !managed.length) return [];
   const cfg = settings.config;
@@ -3647,13 +3679,13 @@ function projectMcpActivation(
   const disabled = new Set((cfg.disabledMcpjsonServers as string[] | undefined) ?? []);
   const add =
     grant && cfg.enableAllProjectMcpServers === undefined
-      ? ids.filter((name) => !enabled.has(name) && !disabled.has(name))
+      ? servers.filter((server) => !enabled.has(server.key) && !disabled.has(server.key))
       : [];
-  const owned = [...new Set([...managed.filter((id) => enabled.has(id)), ...add])];
+  const owned = [...new Set([...managed.filter((server) => enabled.has(server.key)), ...add])];
   if (!owned.length) return [];
-  const mcpActivation = { ...activation, ids: owned };
+  const mcpActivation = activation(owned);
   if (!add.length) return [{ ...base, op: 'none', outcome: 'unchanged', mcpActivation, root }];
-  const edits = add.map((name) => ({ keyPath: address(name), value: name }));
+  const edits = add.map((server) => ({ keyPath: address(server.key), value: server.key }));
   const baseContent = settings.content ?? '';
   try {
     return [
@@ -3661,7 +3693,7 @@ function projectMcpActivation(
         ...base,
         op: 'write',
         outcome: 'written',
-        reason: `approve ${add.join(', ')}`,
+        reason: `approve ${add.map((server) => server.key).join(', ')}`,
         content: applyKeysEdits(baseContent, 'json', edits),
         root,
         expectedHash: settings.content === null ? null : hashContent(settings.content),
@@ -3682,6 +3714,90 @@ function projectMcpActivation(
       },
     ];
   }
+}
+
+const PLUGIN_REFUSAL = 'Refusing to activate a plugin with unrelated files or servers';
+
+function refuseActivation(
+  action: Pick<Action, 'app' | 'type' | 'id' | 'path'>,
+  reason: string
+): Action {
+  return {
+    app: action.app,
+    type: action.type,
+    id: action.id,
+    path: action.path,
+    op: 'none',
+    outcome: 'conflict',
+    detail: 'foreign',
+    reason,
+  };
+}
+
+/**
+ * Why `content` is not the host the activation names, or null when it is:
+ * every activated key holds its app's render, and a plugin host holds
+ * nothing else. Another app sharing the host may have written a key last.
+ */
+function activationMismatch(activation: McpActivation, content: string): string | null {
+  const doc = parseStructured(content, activation.format).root;
+  const changed = activation.servers.find(
+    (server) =>
+      doc === null ||
+      sliceHash(valueAtKeyPath(doc, server.keyPath) ?? null) !== sliceHash(server.value)
+  );
+  if (changed)
+    return `${changed.key} in ${activation.host} would not hold this app's server; not activating it`;
+  if (
+    activation.kind === 'plugin' &&
+    !(
+      doc !== null &&
+      Object.keys(doc).every((key) => key === 'mcpServers') &&
+      isPlainObject(doc.mcpServers) &&
+      Object.keys(doc.mcpServers).every((name) =>
+        activation.servers.some((server) => server.key === name)
+      )
+    )
+  )
+    return PLUGIN_REFUSAL;
+  return null;
+}
+
+/**
+ * Ownership retires stale keys into a host after it was planned, and another
+ * app may write the same host, so an activation is bound to the host as the
+ * whole run leaves it: its hash is taken from the host's last writer, or the
+ * captured bytes when nothing writes it, and it moves after that writer. An
+ * activation that writes applies only while every key it names still holds
+ * its app's render, and a new plugin only when its host holds nothing else.
+ */
+export function settleMcpActivation(actions: readonly Action[], capture: SyncCapture): Action[] {
+  const captured = new Map(Object.values(capture.mcp).map((host) => [host.path, host]));
+  const placed = actions.map((action, index) => {
+    const activation = action.mcpActivation;
+    if (!activation) return { action, at: index };
+    let last = -1;
+    actions.forEach((candidate, position) => {
+      if (candidate !== action && candidate.path === activation.host && candidate.op !== 'none')
+        last = position;
+    });
+    const writer = last < 0 ? undefined : actions[last];
+    const content = writer
+      ? writer.op === 'write'
+        ? writer.content
+        : undefined
+      : (captured.get(activation.host)?.content ?? '');
+    const at = last > index ? last + 0.5 : index;
+    if (content === undefined)
+      return { action: refuseActivation(action, 'MCP definition is removed by this run'), at };
+    const mismatch = action.op === 'write' ? activationMismatch(activation, content) : null;
+    if (mismatch !== null) return { action: refuseActivation(action, mismatch), at };
+    return {
+      action: { ...action, mcpActivation: { ...activation, hash: hashContent(content) } },
+      at,
+    };
+  });
+  return placed.sort((left, right) => left.at - right.at).map(({ action }) => action);
 }
 
 /**
@@ -4033,13 +4149,8 @@ export function preflightProjectActions(
  * slice reports the value asb would write beside the one on disk.
  */
 export function explainMcp(input: PlanInput, target: string): ExplainSlice[] {
-  const { config, inventory, capture, table } = input;
-  const byId = new Map(
-    inventory.components
-      .filter((component) => component.type === 'mcp')
-      .map((component) => [component.id, component])
-  );
-  const assumeInstalled = new Set(config.apps.assumeInstalled);
+  const { capture } = input;
+  const { byId, rows, wanted } = mcpRunHosts(input);
 
   const slices: ExplainSlice[] = [];
   for (const action of planMcp(input)) {
@@ -4048,23 +4159,59 @@ export function explainMcp(input: PlanInput, target: string): ExplainSlice[] {
     }
   }
 
-  for (const appId of config.apps.enabled) {
-    const row = table.find((candidate) => candidate.id === appId)?.mcp;
+  for (const { app: appId, row, selected } of rows) {
     const captured = capture.mcp[appId];
-    if (!row || !captured) continue;
-    if (capture.installed[appId] !== true && !assumeInstalled.has(appId)) continue;
-    const { slices: hostSlices } = planMcpHost(
+    if (!captured) continue;
+    const pathMatch = captured.path === target || captured.path.endsWith(`${path.sep}${target}`);
+    const names = (id: string): boolean => id === target || mcpDiskKey(row, id) === target;
+    // What sync reports for the whole host, said wherever the target names it.
+    const hostFailure = (failure: { outcome: Outcome; detail: string; reason: string }) => {
+      if (appId !== target && !pathMatch && !selected.some(names)) return;
+      const components = selected.flatMap((id) => byId.get(id) ?? []);
+      slices.push({
+        app: appId,
+        path: captured.path,
+        ...failure,
+        provenance: null,
+        currentHash: null,
+        desiredHash: null,
+        desired: null,
+        components: components.map((component) => ({ id: component.id, path: component.path })),
+        sources: componentSources(components),
+      });
+    };
+    if (captured.escapes === true) {
+      hostFailure({
+        outcome: 'blocked',
+        detail: 'path-escape',
+        reason: `parent directory of ${captured.path} resolves outside the app root; not touching it`,
+      });
+      continue;
+    }
+    if (captured.root === null) {
+      hostFailure({
+        outcome: 'failed',
+        detail: 'parse-error',
+        reason: `cannot read ${path.basename(captured.path)}, MCP servers not merged: ${captured.error ?? 'document root must be an object'}`,
+      });
+      continue;
+    }
+    const { slices: hostSlices, failure } = planMcpHost(
       appId,
       row,
       captured,
-      input.selection(appId, 'mcp'),
+      selected,
       byId,
-      new Set<string>(),
-      input.project
+      wanted,
+      input.project,
+      input.owns
     );
+    if (failure) {
+      hostFailure(failure);
+      continue;
+    }
     for (const slice of hostSlices) {
-      const pathMatch = captured.path === target || captured.path.endsWith(`${path.sep}${target}`);
-      if (slice.id !== target && appId !== target && !pathMatch) continue;
+      if (!names(slice.id) && appId !== target && !pathMatch) continue;
       const component = byId.get(slice.id);
       const explained: ExplainSlice = {
         app: appId,
@@ -4116,11 +4263,17 @@ function maskCredentialChild(child: unknown, envKeyName: string | undefined): un
   return child;
 }
 
+/**
+ * Credential maps are masked whole. Any other string, such as a `url`,
+ * `serverUrl` or an argument, loses URL userinfo, query and fragment, where
+ * an API key or token rides.
+ */
 function maskMcpCredentialMaps(
   value: unknown,
   credentialKeys: ReadonlySet<string>,
   envKeyName?: string
 ): unknown {
+  if (typeof value === 'string') return redactCredentials(value);
   if (Array.isArray(value)) {
     return value.map((member) => maskMcpCredentialMaps(member, credentialKeys, envKeyName));
   }
